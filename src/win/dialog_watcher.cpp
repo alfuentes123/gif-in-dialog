@@ -724,12 +724,18 @@ void DialogWatcher::RemoveTrackedUiaDialog(uint64_t key) {
     LeaveCriticalSection(&uia_state_->cs);
 }
 
-void DialogWatcher::WatchOwnProcessThread(DWORD thread_id) {
+bool DialogWatcher::WatchOwnProcessThread(DWORD thread_id) {
     UnwatchOwnProcessThread();
-    if (thread_id == 0) return;
+    if (thread_id == 0) return false;
     own_thread_hook_ = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_LOCATIONCHANGE,
         nullptr, WinEventProc, GetCurrentProcessId(), thread_id, WINEVENT_OUTOFCONTEXT);
+    if (!own_thread_hook_) {
+        DebugLog("WatchOwnProcessThread SetWinEventHook failed with error " +
+                 std::to_string(GetLastError()));
+        return false;
+    }
+    return true;
 }
 
 void DialogWatcher::UnwatchOwnProcessThread() {

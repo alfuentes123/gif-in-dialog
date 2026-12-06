@@ -71,7 +71,7 @@ public:
     void RemoveTrackedUiaDialog(uint64_t key);
 
     // Watch/unwatch a specific thread inside our own process (used for "Test GIF...").
-    void WatchOwnProcessThread(DWORD thread_id);
+    bool WatchOwnProcessThread(DWORD thread_id);
     void UnwatchOwnProcessThread();
 
     // Explicitly inspect a known HWND (e.g., for the tray menu's "Test GIF..." dialog).

@@ -783,11 +783,8 @@ void TrayApp::TriggerTestDialog() {
     test_dialog_hwnd_ = nullptr;
     test_find_attempts_ = 0;
 
-    DWORD tid = 0;
-    HANDLE th = CreateThread(nullptr, 0, TestDialogThreadProc, hwnd_, CREATE_SUSPENDED, &tid);
+    HANDLE th = CreateThread(nullptr, 0, TestDialogThreadProc, hwnd_, 0, nullptr);
     if (th) {
-        watcher_.WatchOwnProcessThread(tid);
-        ResumeThread(th);
         CloseHandle(th);
         SetTimer(hwnd_, kTestFindTimerId, 30, nullptr);
     } else {
@@ -1187,10 +1184,11 @@ LRESULT TrayApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HWND found = FindWindowW(L"#32770", kTestDialogTitle);
                 if (found) {
                     DWORD pid = 0;
-                    GetWindowThreadProcessId(found, &pid);
+                    const DWORD dialog_tid = GetWindowThreadProcessId(found, &pid);
                     if (pid == GetCurrentProcessId() && IsWindowVisible(found)) {
                         KillTimer(hwnd, kTestFindTimerId);
                         test_dialog_hwnd_ = found;
+                        watcher_.WatchOwnProcessThread(dialog_tid);
                         watcher_.InspectExplicitHwnd(found);
                         return 0;
                     }
