@@ -18,9 +18,15 @@ public:
     const std::filesystem::path& Folder() const { return folder_; }
 
     void Refresh();
+    static bool ScanFolder(const std::filesystem::path& folder,
+                           std::vector<std::filesystem::path>& out_files);
+    void ApplyScannedFiles(std::vector<std::filesystem::path> scanned);
     size_t Count() const { return files_.size(); }
 
     std::optional<std::filesystem::path> NextGif();
+    std::optional<std::filesystem::path> NextGifCached();
+    std::vector<std::filesystem::path> PickCandidatesCached(size_t max_count);
+    void MarkPicked(const std::filesystem::path& chosen);
 
 private:
     void RefillBag();

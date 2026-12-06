@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <string>
 
@@ -17,6 +18,7 @@ bool LoadGifWithWic(const std::wstring& path,
 bool LoadGifWithWicSized(
     const std::wstring& path,
     const std::function<void(int logical_w, int logical_h, int& target_w, int& target_h)>& size_fn,
-    core::AnimatedGif& out_gif);
+    core::AnimatedGif& out_gif,
+    const std::atomic<bool>* cancel = nullptr);
 
 }  // namespace win

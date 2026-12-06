@@ -149,7 +149,11 @@ std::filesystem::path GetExecutablePath() {
 
 std::filesystem::path GetExecutableDir() {
     const auto p = GetExecutablePath();
-    return p.empty() ? std::filesystem::current_path() : p.parent_path();
+    if (!p.empty()) {
+        return p.parent_path();
+    }
+    std::error_code ec;
+    return std::filesystem::current_path(ec);
 }
 
 std::string GetWindowClassUtf8(HWND hwnd) {

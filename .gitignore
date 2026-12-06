@@ -4,4 +4,4 @@ build*/
 .vs/
 config.ini
 *.log
-dist/
+dist/gifs/*

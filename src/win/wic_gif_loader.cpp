@@ -97,8 +97,12 @@ bool ProbeGifDimensionsWithWic(const std::wstring& path, int& out_w, int& out_h)
 bool LoadGifWithWicSized(
     const std::wstring& path,
     const std::function<void(int logical_w, int logical_h, int& target_w, int& target_h)>& size_fn,
-    core::AnimatedGif& out_gif) {
+    core::AnimatedGif& out_gif,
+    const std::atomic<bool>* cancel) {
     constexpr UINT kMaxFrameDim = 8192;
+    if (cancel && cancel->load(std::memory_order_acquire)) {
+        return false;
+    }
 
     IWICImagingFactory* factory = CreateWicFactory();
     if (!factory) return false;
@@ -144,6 +148,11 @@ bool LoadGifWithWicSized(
     // Reuse a single frame pixel buffer across iterations to cap peak memory
     core::RawGifFrame rf;
     for (UINT i = 0; i < frame_count; ++i) {
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            decoder->Release();
+            factory->Release();
+            return false;
+        }
         IWICBitmapFrameDecode* frame = nullptr;
         if (FAILED(decoder->GetFrame(i, &frame)) || !frame) {
             continue;

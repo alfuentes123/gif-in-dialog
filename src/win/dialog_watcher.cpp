@@ -53,11 +53,17 @@ uint64_t HashRuntimeId(const int* data, size_t count) {
 struct ChildStats {
     int button_count = 0;
     std::vector<std::string> button_labels;
-    bool has_file_picker_child = false;
+    bool has_dui_view = false;
+    bool has_shell_def_view = false;
+    bool has_combo_or_toolbar = false;
     bool has_tab_control = false;
     bool has_direct_ui = false;
     int edit_count = 0;
     bool has_multiline_edit = false;
+
+    bool IsFilePicker() const {
+        return has_dui_view || (has_shell_def_view && has_combo_or_toolbar);
+    }
 };
 
 BOOL CALLBACK EnumChildProc(HWND child, LPARAM lp) {
@@ -79,8 +85,12 @@ BOOL CALLBACK EnumChildProc(HWND child, LPARAM lp) {
                 stats->button_labels.push_back(std::move(text));
             }
         }
-    } else if (cls == "DUIViewWndClassName" || cls == "SHELLDLL_DefView" || cls == "ComboBoxEx32") {
-        stats->has_file_picker_child = true;
+    } else if (cls == "DUIViewWndClassName") {
+        stats->has_dui_view = true;
+    } else if (cls == "SHELLDLL_DefView") {
+        stats->has_shell_def_view = true;
+    } else if (cls == "ComboBoxEx32" || cls == "ComboBox" || cls == "ToolbarWindow32") {
+        stats->has_combo_or_toolbar = true;
     } else if (cls == "SysTabControl32") {
         stats->has_tab_control = true;
     } else if (cls == "DirectUIHWND") {
@@ -318,9 +328,22 @@ struct UiaSharedState {
     HANDLE wake_event = nullptr;
     HANDLE stop_event = nullptr;
     DWORD self_pid = 0;
-    bool has_is_dialog_prop = false;
-    IUIAutomation* uia = nullptr;
+    std::atomic<bool> has_is_dialog_prop{false};
+    IUIAutomation* uia = nullptr;  // Guarded by cs
     std::vector<TrackedUiaDialog> in_window_dialogs;
+
+    IUIAutomation* AcquireUia() {
+        if (!cs_init || stopping.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        EnterCriticalSection(&cs);
+        IUIAutomation* ptr = (!stopping.load(std::memory_order_acquire) && uia) ? uia : nullptr;
+        if (ptr) {
+            ptr->AddRef();
+        }
+        LeaveCriticalSection(&cs);
+        return ptr;
+    }
 
     bool Init(HWND ctrl) {
         if (!cs_init) {
@@ -397,7 +420,16 @@ public:
     HRESULT STDMETHODCALLTYPE HandleAutomationEvent(IUIAutomationElement* sender,
                                                     EVENTID event_id) override {
         if (!sender || event_id != UIA_Window_WindowOpenedEventId ||
-            !state_ || state_->stopping.load(std::memory_order_acquire) || !state_->uia) {
+            !state_ || state_->stopping.load(std::memory_order_acquire)) {
+            return S_OK;
+        }
+        struct UiaRefGuard {
+            IUIAutomation* ptr = nullptr;
+            ~UiaRefGuard() {
+                if (ptr) ptr->Release();
+            }
+        } local_uia{state_->AcquireUia()};
+        if (!local_uia.ptr) {
             return S_OK;
         }
 
@@ -436,7 +468,7 @@ public:
             sender->get_CurrentControlType(&ctrl_type);
         }
 
-        const bool is_uia_dialog = state_->has_is_dialog_prop
+        const bool is_uia_dialog = state_->has_is_dialog_prop.load(std::memory_order_acquire)
                                        ? GetUiaBoolProperty(sender, UIA_IsDialogPropertyId, true)
                                        : false;
         const bool is_modal = GetUiaBoolProperty(sender, UIA_WindowIsModalPropertyId, true);
@@ -485,7 +517,7 @@ public:
         // Collect child buttons and check for tab control while skipping TitleBar/MenuBar/Document subtrees
         std::vector<std::string> buttons;
         bool has_tab = false;
-        CollectDialogControlsFiltered(state_->uia, sender, buttons, has_tab);
+        CollectDialogControlsFiltered(local_uia.ptr, sender, buttons, has_tab);
 
         core::DialogCandidate cand;
         cand.class_name = cls;
@@ -512,7 +544,7 @@ public:
 
             ChildStats stats;
             EnumChildWindows(root_hwnd, EnumChildProc, reinterpret_cast<LPARAM>(&stats));
-            cand.has_file_picker_child = stats.has_file_picker_child;
+            cand.has_file_picker_child = stats.IsFilePicker();
             cand.has_tab_control = has_tab || stats.has_tab_control;
             cand.has_multiline_or_many_inputs = stats.has_multiline_edit || stats.edit_count > 2;
             if (buttons.empty() && !stats.button_labels.empty()) {
@@ -586,6 +618,15 @@ bool DialogWatcher::Start(HWND controller_hwnd) {
     add_hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);
     add_hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
 
+    if (hooks_.empty()) {
+        DebugLog("All SetWinEventHook registrations failed");
+        Stop();
+        return false;
+    }
+    if (hooks_.size() < 5) {
+        DebugLog("Warning: only " + std::to_string(hooks_.size()) + "/5 WinEvent hooks installed");
+    }
+
     auto state = std::make_shared<UiaSharedState>();
     if (state->Init(controller_hwnd)) {
         auto* thread_arg = new std::shared_ptr<UiaSharedState>(state);
@@ -597,7 +638,7 @@ bool DialogWatcher::Start(HWND controller_hwnd) {
         }
     }
 
-    return !hooks_.empty();
+    return true;
 }
 
 void DialogWatcher::Stop() {
@@ -858,7 +899,7 @@ void DialogWatcher::InspectAndPostHwnd(HWND hwnd, bool from_dialog_start, bool i
     cand.is_topmost = (ex_style & WS_EX_TOPMOST) != 0;
     cand.is_cloaked = IsWindowCloaked(hwnd);
     cand.is_minimized_or_maximized = IsIconic(hwnd) || IsZoomed(hwnd);
-    cand.has_file_picker_child = stats.has_file_picker_child;
+    cand.has_file_picker_child = stats.IsFilePicker();
     cand.has_tab_control = stats.has_tab_control;
     cand.has_multiline_or_many_inputs = stats.has_multiline_edit || stats.edit_count > 2;
     cand.button_labels = std::move(stats.button_labels);
@@ -905,7 +946,9 @@ void DialogWatcher::RunUiaLoop(std::shared_ptr<UiaSharedState> state) {
         if (com_init) CoUninitialize();
         return;
     }
+    EnterCriticalSection(&state->cs);
     state->uia = uia;
+    LeaveCriticalSection(&state->cs);
 
     IUIAutomationElement* root = nullptr;
     IUIAutomationCacheRequest* cache_req = nullptr;
@@ -924,7 +967,7 @@ void DialogWatcher::RunUiaLoop(std::shared_ptr<UiaSharedState> state) {
         cache_req->AddProperty(UIA_WindowIsModalPropertyId);
         cache_req->AddProperty(UIA_RuntimeIdPropertyId);
         if (SUCCEEDED(cache_req->AddProperty(UIA_IsDialogPropertyId))) {
-            state->has_is_dialog_prop = true;
+            state->has_is_dialog_prop.store(true, std::memory_order_release);
         }
 
         handler = new UiaWindowOpenedHandler(state);
@@ -1038,12 +1081,14 @@ void DialogWatcher::RunUiaLoop(std::shared_ptr<UiaSharedState> state) {
     if (subscribed && root && handler) {
         uia->RemoveAutomationEventHandler(UIA_Window_WindowOpenedEventId, root, handler);
     }
+    EnterCriticalSection(&state->cs);
+    state->uia = nullptr;
+    LeaveCriticalSection(&state->cs);
     state->ClearDialogs();
     if (handler) handler->Release();
     if (cache_req) cache_req->Release();
     if (root) root->Release();
     uia->Release();
-    state->uia = nullptr;
 
     if (com_init) CoUninitialize();
 }

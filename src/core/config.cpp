@@ -207,6 +207,7 @@ bool ParseConfigIni(const std::string& content, AppConfig& cfg) {
 
     // Strip UTF-8 BOM if present
     bool first_line = true;
+    bool has_content = false;
     while (std::getline(stream, line)) {
         if (first_line) {
             first_line = false;
@@ -219,6 +220,9 @@ bool ParseConfigIni(const std::string& content, AppConfig& cfg) {
         }
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
+        }
+        if (!Trim(line).empty()) {
+            has_content = true;
         }
         std::string trimmed = Trim(StripInlineComment(line));
         if (trimmed.empty()) {
@@ -285,7 +289,7 @@ bool ParseConfigIni(const std::string& content, AppConfig& cfg) {
     if (cfg.min_dialog_height_px > cfg.max_dialog_height_px) {
         cfg.min_dialog_height_px = cfg.max_dialog_height_px;
     }
-    return true;
+    return has_content;
 }
 
 std::string SerializeConfigIni(const AppConfig& cfg) {
@@ -324,6 +328,9 @@ bool LoadConfigFile(const std::filesystem::path& path, AppConfig& cfg) {
     }
     std::ostringstream ss;
     ss << in.rdbuf();
+    if (in.bad()) {
+        return false;
+    }
     return ParseConfigIni(ss.str(), cfg);
 }
 
