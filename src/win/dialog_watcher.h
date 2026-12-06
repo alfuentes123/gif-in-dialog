@@ -13,6 +13,8 @@ struct IUIAutomationElement;
 
 namespace win {
 
+struct UiaSharedState;
+
 constexpr UINT WM_APP_DIALOG_OPENED = WM_APP + 10;      // LPARAM = DetectedDialogEvent*
 constexpr UINT WM_APP_DIALOG_UPDATED = WM_APP + 11;     // LPARAM = DialogUpdateEvent*
 constexpr UINT WM_APP_DIALOG_CLOSED = WM_APP + 12;      // LPARAM = DialogClosedEvent*
@@ -79,8 +81,6 @@ public:
     void ProcessCoalescedInspections();
 
 private:
-    struct UiaSharedState;
-
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook,
                                       DWORD event,
                                       HWND hwnd,

@@ -279,3 +279,32 @@ TEST_CASE(classifier_dpi_scaled_size_bounds) {
     d.dpi_scale = 1.0;
     EXPECT_FALSE(core::ClassifyDialog(d, cfg).should_show);
 }
+
+TEST_CASE(classifier_unicode_ellipsis_mnemonics_and_normal_window_rejection) {
+    EXPECT_EQ(core::NormalizeButtonLabel("Delete\xE2\x80\xA6"), std::string("delete"));
+    EXPECT_EQ(core::NormalizeButtonLabel("&Save (&S)..."), std::string("save"));
+    EXPECT_EQ(core::NormalizeButtonLabel("Yes(&Y)"), std::string("yes"));
+
+    core::AppConfig conf_cfg;
+    conf_cfg.detection_mode = core::DetectionMode::ConfirmationsOnly;
+    auto d = MakeBaseDialog();
+    d.button_labels = {"Delete\xE2\x80\xA6", "Cancel (&C)"};
+    d.button_count = 2;
+    EXPECT_TRUE(core::ClassifyDialog(d, conf_cfg).should_show);
+
+    // Unowned, non-modal normal app window with 1 button must not match
+    core::AppConfig all_cfg;
+    all_cfg.detection_mode = core::DetectionMode::AllAlerts;
+    core::DialogCandidate app_win;
+    app_win.class_name = "MyAppMainWindow";
+    app_win.title = "My Utility";
+    app_win.process_name = "myutil.exe";
+    app_win.rect = {100, 100, 700, 500};
+    app_win.is_win32_dialog = false;
+    app_win.is_uia_dialog = false;
+    app_win.has_owner = false;
+    app_win.is_modal = false;
+    app_win.button_labels = {"Play"};
+    app_win.button_count = 1;
+    EXPECT_FALSE(core::ClassifyDialog(app_win, all_cfg).should_show);
+}

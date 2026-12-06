@@ -14,19 +14,23 @@ namespace win {
 
 namespace {
 
-CRITICAL_SECTION g_log_cs;
-bool g_log_cs_init = false;
+std::mutex g_log_mutex;
 std::string g_debug_log_path;
-
-void EnsureLogCs() {
-    if (!g_log_cs_init) {
-        InitializeCriticalSection(&g_log_cs);
-        g_log_cs_init = true;
-    }
-}
 
 std::wstring QuotePath(const std::wstring& p) {
     return L"\"" + p + L"\"";
+}
+
+std::wstring TrimWide(const std::wstring& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == L' ' || s[start] == L'\t' || s[start] == L'\r' || s[start] == L'\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == L' ' || s[end - 1] == L'\t' || s[end - 1] == L'\r' || s[end - 1] == L'\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
 }
 
 }  // namespace
@@ -214,9 +218,28 @@ bool IsAutoStartEnabled() {
     }
     DWORD type = 0;
     DWORD bytes = 0;
-    const LSTATUS st = RegQueryValueExW(key, kRunValueName, nullptr, &type, nullptr, &bytes);
+    LSTATUS st = RegQueryValueExW(key, kRunValueName, nullptr, &type, nullptr, &bytes);
+    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || bytes <= sizeof(wchar_t)) {
+        RegCloseKey(key);
+        return false;
+    }
+
+    std::vector<wchar_t> buf((bytes / sizeof(wchar_t)) + 1, L'\0');
+    st = RegQueryValueExW(key, kRunValueName, nullptr, &type,
+                          reinterpret_cast<LPBYTE>(buf.data()), &bytes);
     RegCloseKey(key);
-    return st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && bytes > sizeof(wchar_t);
+    if (st != ERROR_SUCCESS) {
+        return false;
+    }
+
+    const std::wstring stored = TrimWide(std::wstring(buf.data()));
+    const std::wstring exe_path = GetExecutablePath().wstring();
+    if (exe_path.empty()) {
+        return !stored.empty();
+    }
+    const std::wstring quoted_exe = QuotePath(exe_path);
+    return _wcsicmp(stored.c_str(), quoted_exe.c_str()) == 0 ||
+           _wcsicmp(stored.c_str(), exe_path.c_str()) == 0;
 }
 
 bool SetAutoStartEnabled(bool enable) {
@@ -281,15 +304,12 @@ std::optional<std::wstring> PickFolderDialog(HWND owner, const std::wstring& ini
 }
 
 void SetDebugLogPath(const std::string& utf8_path) {
-    EnsureLogCs();
-    EnterCriticalSection(&g_log_cs);
+    std::lock_guard<std::mutex> lock(g_log_mutex);
     g_debug_log_path = utf8_path;
-    LeaveCriticalSection(&g_log_cs);
 }
 
 void DebugLog(const std::string& msg) {
-    EnsureLogCs();
-    EnterCriticalSection(&g_log_cs);
+    std::lock_guard<std::mutex> lock(g_log_mutex);
     if (!g_debug_log_path.empty()) {
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -302,7 +322,6 @@ void DebugLog(const std::string& msg) {
             out << "[" << ts << "] " << msg << "\n";
         }
     }
-    LeaveCriticalSection(&g_log_cs);
 }
 
 }  // namespace win

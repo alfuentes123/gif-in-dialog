@@ -135,30 +135,207 @@ struct TrackedUiaDialog {
     double dpi_scale = 1.0;
 };
 
+std::string BstrToUtf8(BSTR bstr) {
+    if (!bstr) return {};
+    const UINT len = SysStringLen(bstr);
+    if (len == 0) return {};
+    return WideToUtf8(std::wstring(bstr, len));
+}
+
+bool IsChromeCaptionButtonName(const std::string& s) {
+    return s == "Minimize" || s == "Maximize" || s == "Restore" || s == "System";
+}
+
+bool IsTitleBarCaptionAutomationId(const std::string& aid) {
+    return aid == "Minimize" || aid == "Maximize" || aid == "Restore" ||
+           aid == "Minimize-Restore" || aid == "SystemMenuBar" ||
+           aid == "TitleBarMinButton" || aid == "TitleBarMaxButton" ||
+           aid == "TitleBarCloseButton" || aid == "PART_Close";
+}
+
+bool GetUiaBoolProperty(IUIAutomationElement* el, PROPERTYID prop_id, bool try_cached) {
+    if (!el) return false;
+    VARIANT v;
+    VariantInit(&v);
+    if (try_cached && SUCCEEDED(el->GetCachedPropertyValue(prop_id, &v)) && v.vt == VT_BOOL) {
+        const bool res = (v.boolVal == VARIANT_TRUE);
+        VariantClear(&v);
+        return res;
+    }
+    VariantClear(&v);
+    if (SUCCEEDED(el->GetCurrentPropertyValue(prop_id, &v)) && v.vt == VT_BOOL) {
+        const bool res = (v.boolVal == VARIANT_TRUE);
+        VariantClear(&v);
+        return res;
+    }
+    VariantClear(&v);
+    return false;
+}
+
+uint64_t ExtractSafeArrayRuntimeKey(SAFEARRAY* psa) {
+    if (!psa) return 0;
+    int* data = nullptr;
+    LONG lb = 0, ub = -1;
+    SafeArrayGetLBound(psa, 1, &lb);
+    SafeArrayGetUBound(psa, 1, &ub);
+    uint64_t key = 0;
+    if (ub >= lb && SUCCEEDED(SafeArrayAccessData(psa, reinterpret_cast<void**>(&data)))) {
+        key = HashRuntimeId(data, static_cast<size_t>(ub - lb + 1));
+        SafeArrayUnaccessData(psa);
+    }
+    return key;
+}
+
+uint64_t GetUiaRuntimeKey(IUIAutomationElement* el) {
+    if (!el) return 0;
+    uint64_t key = 0;
+    VARIANT v_rtid;
+    VariantInit(&v_rtid);
+    if (SUCCEEDED(el->GetCachedPropertyValue(UIA_RuntimeIdPropertyId, &v_rtid)) &&
+        (v_rtid.vt == (VT_ARRAY | VT_I4)) && v_rtid.parray) {
+        key = ExtractSafeArrayRuntimeKey(v_rtid.parray);
+    }
+    VariantClear(&v_rtid);
+    if (key == 0) {
+        SAFEARRAY* psa = nullptr;
+        if (SUCCEEDED(el->GetRuntimeId(&psa)) && psa) {
+            key = ExtractSafeArrayRuntimeKey(psa);
+            SafeArrayDestroy(psa);
+        }
+    }
+    if (key == 0) {
+        key = (reinterpret_cast<uint64_t>(el)) | (1ULL << 63);
+    }
+    return key;
+}
+
+void CollectDialogControlsFiltered(IUIAutomation* uia,
+                                   IUIAutomationElement* root_el,
+                                   std::vector<std::string>& out_buttons,
+                                   bool& out_has_tab) {
+    out_buttons.clear();
+    out_has_tab = false;
+    if (!uia || !root_el) return;
+
+    IUIAutomationTreeWalker* walker = nullptr;
+    if (FAILED(uia->get_ControlViewWalker(&walker)) || !walker) {
+        return;
+    }
+
+    struct StackItem {
+        IUIAutomationElement* el = nullptr;
+        int depth = 0;
+    };
+    std::vector<StackItem> stack;
+    stack.reserve(32);
+
+    auto push_children = [&](IUIAutomationElement* parent, int next_depth) {
+        std::vector<IUIAutomationElement*> children;
+        IUIAutomationElement* child = nullptr;
+        if (SUCCEEDED(walker->GetFirstChildElement(parent, &child)) && child) {
+            while (child) {
+                children.push_back(child);
+                if (children.size() >= 32) {
+                    break;
+                }
+                IUIAutomationElement* next = nullptr;
+                if (FAILED(walker->GetNextSiblingElement(child, &next))) {
+                    next = nullptr;
+                }
+                child = next;
+            }
+        }
+        // Push in reverse so DFS visits children in natural left-to-right order
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            stack.push_back({*it, next_depth});
+        }
+    };
+
+    push_children(root_el, 1);
+
+    int visited = 0;
+    constexpr int kMaxVisitedNodes = 160;
+    constexpr int kMaxDepth = 6;
+
+    while (!stack.empty()) {
+        StackItem cur = stack.back();
+        stack.pop_back();
+
+        if (!cur.el) continue;
+        ++visited;
+
+        if (visited > kMaxVisitedNodes || (out_buttons.size() >= 10 && out_has_tab)) {
+            cur.el->Release();
+            continue;
+        }
+
+        CONTROLTYPEID ct = 0;
+        cur.el->get_CurrentControlType(&ct);
+
+        // Skip non-client TitleBar, MenuBar, and embedded web Document subtrees
+        if (ct == UIA_TitleBarControlTypeId || ct == UIA_MenuBarControlTypeId ||
+            ct == UIA_DocumentControlTypeId) {
+            cur.el->Release();
+            continue;
+        }
+
+        if (ct == UIA_TabControlTypeId) {
+            out_has_tab = true;
+        } else if (ct == UIA_ButtonControlTypeId && out_buttons.size() < 12) {
+            BSTR baid = nullptr;
+            cur.el->get_CurrentAutomationId(&baid);
+            const std::string aid = BstrToUtf8(baid);
+            if (baid) SysFreeString(baid);
+
+            if (!IsTitleBarCaptionAutomationId(aid)) {
+                BSTR bname = nullptr;
+                cur.el->get_CurrentName(&bname);
+                std::string btxt = BstrToUtf8(bname);
+                if (bname) SysFreeString(bname);
+
+                if (!btxt.empty() && !IsChromeCaptionButtonName(btxt)) {
+                    out_buttons.push_back(std::move(btxt));
+                }
+            }
+        }
+
+        if (cur.depth < kMaxDepth) {
+            push_children(cur.el, cur.depth + 1);
+        }
+        cur.el->Release();
+    }
+
+    walker->Release();
+}
+
+}  // namespace
+
 struct UiaSharedState {
     CRITICAL_SECTION cs;
     bool cs_init = false;
     std::atomic<bool> stopping{false};
     HWND controller_hwnd = nullptr;
     HANDLE wake_event = nullptr;
+    HANDLE stop_event = nullptr;
     DWORD self_pid = 0;
     bool has_is_dialog_prop = false;
     IUIAutomation* uia = nullptr;
-    IUIAutomationCondition* button_cond = nullptr;
-    IUIAutomationCondition* tab_cond = nullptr;
     std::vector<TrackedUiaDialog> in_window_dialogs;
 
-    void Init(HWND ctrl, HANDLE wake) {
+    bool Init(HWND ctrl) {
         if (!cs_init) {
             InitializeCriticalSection(&cs);
             cs_init = true;
         }
         controller_hwnd = ctrl;
-        wake_event = wake;
         self_pid = GetCurrentProcessId();
+        wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return wake_event != nullptr && stop_event != nullptr;
     }
 
     void ClearDialogs() {
+        if (!cs_init) return;
         EnterCriticalSection(&cs);
         for (auto& d : in_window_dialogs) {
             if (d.element) {
@@ -172,6 +349,14 @@ struct UiaSharedState {
 
     ~UiaSharedState() {
         ClearDialogs();
+        if (wake_event) {
+            CloseHandle(wake_event);
+            wake_event = nullptr;
+        }
+        if (stop_event) {
+            CloseHandle(stop_event);
+            stop_event = nullptr;
+        }
         if (cs_init) {
             DeleteCriticalSection(&cs);
             cs_init = false;
@@ -179,20 +364,12 @@ struct UiaSharedState {
     }
 };
 
-std::string BstrToUtf8(BSTR bstr) {
-    if (!bstr) return {};
-    const UINT len = SysStringLen(bstr);
-    if (len == 0) return {};
-    return WideToUtf8(std::wstring(bstr, len));
-}
-
-bool IsChromeCaptionButtonName(const std::string& s) {
-    return s == "Minimize" || s == "Maximize" || s == "Restore" || s == "System";
-}
+namespace {
 
 class UiaWindowOpenedHandler final : public IUIAutomationEventHandler {
 public:
-    explicit UiaWindowOpenedHandler(UiaSharedState* state) : state_(state) {}
+    explicit UiaWindowOpenedHandler(std::shared_ptr<UiaSharedState> state)
+        : state_(std::move(state)) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -259,27 +436,10 @@ public:
             sender->get_CurrentControlType(&ctrl_type);
         }
 
-        bool is_uia_dialog = false;
-        if (state_->has_is_dialog_prop) {
-            VARIANT v_dlg;
-            VariantInit(&v_dlg);
-            if (SUCCEEDED(sender->GetCachedPropertyValue(UIA_IsDialogPropertyId, &v_dlg)) &&
-                v_dlg.vt == VT_BOOL) {
-                is_uia_dialog = (v_dlg.boolVal == VARIANT_TRUE);
-            }
-            VariantClear(&v_dlg);
-        }
-
-        bool is_modal = false;
-        {
-            VARIANT v_mod;
-            VariantInit(&v_mod);
-            if (SUCCEEDED(sender->GetCachedPropertyValue(UIA_WindowIsModalPropertyId, &v_mod)) &&
-                v_mod.vt == VT_BOOL) {
-                is_modal = (v_mod.boolVal == VARIANT_TRUE);
-            }
-            VariantClear(&v_mod);
-        }
+        const bool is_uia_dialog = state_->has_is_dialog_prop
+                                       ? GetUiaBoolProperty(sender, UIA_IsDialogPropertyId, true)
+                                       : false;
+        const bool is_modal = GetUiaBoolProperty(sender, UIA_WindowIsModalPropertyId, true);
 
         if (!is_uia_dialog && !is_modal &&
             ctrl_type != UIA_WindowControlTypeId &&
@@ -320,62 +480,12 @@ public:
             }
         }
 
-        uint64_t key = 0;
-        if (!is_in_window && root_hwnd) {
-            key = HwndKey(root_hwnd);
-        } else {
-            VARIANT v_rtid;
-            VariantInit(&v_rtid);
-            if (SUCCEEDED(sender->GetCachedPropertyValue(UIA_RuntimeIdPropertyId, &v_rtid)) &&
-                (v_rtid.vt == (VT_ARRAY | VT_I4)) && v_rtid.parray) {
-                int* data = nullptr;
-                LONG lb = 0, ub = -1;
-                SafeArrayGetLBound(v_rtid.parray, 1, &lb);
-                SafeArrayGetUBound(v_rtid.parray, 1, &ub);
-                if (ub >= lb && SUCCEEDED(SafeArrayAccessData(v_rtid.parray, reinterpret_cast<void**>(&data)))) {
-                    key = HashRuntimeId(data, static_cast<size_t>(ub - lb + 1));
-                    SafeArrayUnaccessData(v_rtid.parray);
-                }
-            }
-            VariantClear(&v_rtid);
-            if (key == 0) {
-                key = (reinterpret_cast<uint64_t>(sender)) | (1ULL << 63);
-            }
-        }
+        const uint64_t key = (!is_in_window && root_hwnd) ? HwndKey(root_hwnd) : GetUiaRuntimeKey(sender);
 
-        // Collect child buttons and check for tab control
+        // Collect child buttons and check for tab control while skipping TitleBar/MenuBar/Document subtrees
         std::vector<std::string> buttons;
-        if (state_->button_cond) {
-            IUIAutomationElementArray* arr = nullptr;
-            if (SUCCEEDED(sender->FindAll(TreeScope_Descendants, state_->button_cond, &arr)) && arr) {
-                int len = 0;
-                arr->get_Length(&len);
-                const int cap = std::min(len, 14);
-                for (int i = 0; i < cap; ++i) {
-                    IUIAutomationElement* btn = nullptr;
-                    if (SUCCEEDED(arr->GetElement(i, &btn)) && btn) {
-                        BSTR bname = nullptr;
-                        btn->get_CurrentName(&bname);
-                        std::string btxt = BstrToUtf8(bname);
-                        if (bname) SysFreeString(bname);
-                        if (!btxt.empty() && !IsChromeCaptionButtonName(btxt)) {
-                            buttons.push_back(std::move(btxt));
-                        }
-                        btn->Release();
-                    }
-                }
-                arr->Release();
-            }
-        }
-
         bool has_tab = false;
-        if (state_->tab_cond) {
-            IUIAutomationElement* tab = nullptr;
-            if (SUCCEEDED(sender->FindFirst(TreeScope_Descendants, state_->tab_cond, &tab)) && tab) {
-                has_tab = true;
-                tab->Release();
-            }
-        }
+        CollectDialogControlsFiltered(state_->uia, sender, buttons, has_tab);
 
         core::DialogCandidate cand;
         cand.class_name = cls;
@@ -385,11 +495,16 @@ public:
         if (cand.rect.empty()) cand.rect = rect;
         cand.dpi_scale = GetWindowDpiScale(root_hwnd);
         cand.is_win32_dialog = (cls == "#32770");
-        cand.is_uia_dialog = is_uia_dialog || (ctrl_type == UIA_WindowControlTypeId) || is_modal;
-        cand.is_modal = is_modal;
-        cand.has_owner = (root_hwnd != nullptr && GetWindow(root_hwnd, GW_OWNER) != nullptr) || is_in_window;
+
+        const HWND owner_hwnd = (!is_in_window && root_hwnd) ? GetWindow(root_hwnd, GW_OWNER) : nullptr;
+        cand.has_owner = (owner_hwnd != nullptr) || is_in_window;
+
+        bool has_dlg_frame = false;
         if (!is_in_window && root_hwnd) {
+            const LONG_PTR style = GetWindowLongPtrW(root_hwnd, GWL_STYLE);
             const LONG_PTR ex = GetWindowLongPtrW(root_hwnd, GWL_EXSTYLE);
+            has_dlg_frame = ((style & DS_MODALFRAME) != 0) || ((ex & WS_EX_DLGMODALFRAME) != 0);
+            cand.is_modal = is_modal || (owner_hwnd != nullptr && !IsWindowEnabled(owner_hwnd)) || has_dlg_frame;
             cand.is_tool_window = (ex & WS_EX_TOOLWINDOW) != 0;
             cand.is_topmost = (ex & WS_EX_TOPMOST) != 0;
             cand.is_cloaked = IsWindowCloaked(root_hwnd);
@@ -405,34 +520,19 @@ public:
             }
             cand.button_count = std::max(stats.button_count, static_cast<int>(buttons.size()));
         } else {
+            cand.is_modal = is_modal;
             cand.has_tab_control = has_tab;
             cand.button_count = static_cast<int>(buttons.size());
         }
+
+        // Only treat UIA_WindowControlTypeId as a dialog signal when modal, owned, dialog-framed, or in-window
+        cand.is_uia_dialog = is_uia_dialog || cand.is_modal ||
+                             (is_in_window && ctrl_type == UIA_WindowControlTypeId) ||
+                             (cand.has_owner && ctrl_type == UIA_WindowControlTypeId);
         cand.button_labels = std::move(buttons);
 
-        if (is_in_window) {
-            EnterCriticalSection(&state_->cs);
-            bool already = false;
-            for (const auto& existing : state_->in_window_dialogs) {
-                if (existing.key == key) {
-                    already = true;
-                    break;
-                }
-            }
-            if (!already && state_->in_window_dialogs.size() < 8) {
-                TrackedUiaDialog tracked;
-                tracked.key = key;
-                tracked.target_hwnd = root_hwnd;
-                tracked.element = sender;
-                tracked.element->AddRef();
-                tracked.last_rect = cand.rect;
-                tracked.dpi_scale = cand.dpi_scale;
-                state_->in_window_dialogs.push_back(tracked);
-                if (state_->wake_event) {
-                    SetEvent(state_->wake_event);
-                }
-            }
-            LeaveCriticalSection(&state_->cs);
+        if (state_->stopping.load(std::memory_order_acquire)) {
+            return S_OK;
         }
 
         auto* ev = new DetectedDialogEvent();
@@ -441,6 +541,13 @@ public:
         ev->dialog_hwnd = is_in_window ? nullptr : root_hwnd;
         ev->pid = pid;
         ev->is_in_window_uia = is_in_window;
+        if (is_in_window) {
+            sender->AddRef();
+            ev->uia_element = std::shared_ptr<IUIAutomationElement>(
+                sender, [](IUIAutomationElement* el) {
+                    if (el) el->Release();
+                });
+        }
         ev->candidate = std::move(cand);
 
         if (!PostMessageW(state_->controller_hwnd, WM_APP_DIALOG_OPENED, 0, reinterpret_cast<LPARAM>(ev))) {
@@ -450,7 +557,7 @@ public:
     }
 
 private:
-    UiaSharedState* state_;
+    std::shared_ptr<UiaSharedState> state_;
     std::atomic<LONG> ref_count_{1};
 };
 
@@ -479,19 +586,25 @@ bool DialogWatcher::Start(HWND controller_hwnd) {
     add_hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);
     add_hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
 
-    uia_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    uia_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (uia_wake_event_ && uia_stop_event_) {
-        uia_thread_ = CreateThread(nullptr, 0, UiaThreadProc, this, 0, nullptr);
+    auto state = std::make_shared<UiaSharedState>();
+    if (state->Init(controller_hwnd)) {
+        auto* thread_arg = new std::shared_ptr<UiaSharedState>(state);
+        uia_thread_ = CreateThread(nullptr, 0, UiaThreadProc, thread_arg, 0, nullptr);
+        if (uia_thread_) {
+            uia_state_ = std::move(state);
+        } else {
+            delete thread_arg;
+        }
     }
 
     return !hooks_.empty();
 }
 
 void DialogWatcher::Stop() {
-    if (controller_hwnd_) {
+    if (controller_hwnd_ && IsWindow(controller_hwnd_)) {
         KillTimer(controller_hwnd_, kInspectCoalesceTimerId);
     }
+    UnwatchOwnProcessThread();
     for (HWINEVENTHOOK h : hooks_) {
         if (h) UnhookWinEvent(h);
     }
@@ -499,22 +612,19 @@ void DialogWatcher::Stop() {
     pending_inspects_.clear();
     tracked_hwnds_.clear();
 
-    if (uia_stop_event_) {
-        SetEvent(uia_stop_event_);
+    if (uia_state_) {
+        uia_state_->stopping.store(true, std::memory_order_release);
+        if (uia_state_->stop_event) {
+            SetEvent(uia_state_->stop_event);
+        }
     }
     if (uia_thread_) {
         WaitForSingleObject(uia_thread_, 3000);
         CloseHandle(uia_thread_);
         uia_thread_ = nullptr;
     }
-    if (uia_wake_event_) {
-        CloseHandle(uia_wake_event_);
-        uia_wake_event_ = nullptr;
-    }
-    if (uia_stop_event_) {
-        CloseHandle(uia_stop_event_);
-        uia_stop_event_ = nullptr;
-    }
+    uia_state_.reset();
+
     if (instance_ == this) {
         instance_ = nullptr;
     }
@@ -529,9 +639,68 @@ void DialogWatcher::RemoveTrackedHwnd(HWND hwnd) {
     if (hwnd) tracked_hwnds_.erase(hwnd);
 }
 
+bool DialogWatcher::AddTrackedUiaDialog(uint64_t key,
+                                        HWND target_hwnd,
+                                        const std::shared_ptr<IUIAutomationElement>& element,
+                                        const core::Rect& initial_rect,
+                                        double dpi_scale) {
+    if (!uia_state_ || !element || uia_state_->stopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    EnterCriticalSection(&uia_state_->cs);
+    for (const auto& existing : uia_state_->in_window_dialogs) {
+        if (existing.key == key) {
+            LeaveCriticalSection(&uia_state_->cs);
+            return true;
+        }
+    }
+    TrackedUiaDialog tracked;
+    tracked.key = key;
+    tracked.target_hwnd = target_hwnd;
+    tracked.element = element.get();
+    tracked.element->AddRef();
+    tracked.last_rect = initial_rect;
+    tracked.dpi_scale = dpi_scale;
+    uia_state_->in_window_dialogs.push_back(tracked);
+    if (uia_state_->wake_event) {
+        SetEvent(uia_state_->wake_event);
+    }
+    LeaveCriticalSection(&uia_state_->cs);
+    return true;
+}
+
+void DialogWatcher::RemoveTrackedUiaDialog(uint64_t key) {
+    if (!uia_state_) return;
+    EnterCriticalSection(&uia_state_->cs);
+    for (auto it = uia_state_->in_window_dialogs.begin(); it != uia_state_->in_window_dialogs.end();) {
+        if (it->key == key) {
+            if (it->element) it->element->Release();
+            it = uia_state_->in_window_dialogs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    LeaveCriticalSection(&uia_state_->cs);
+}
+
+void DialogWatcher::WatchOwnProcessThread(DWORD thread_id) {
+    UnwatchOwnProcessThread();
+    if (thread_id == 0) return;
+    own_thread_hook_ = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_LOCATIONCHANGE,
+        nullptr, WinEventProc, GetCurrentProcessId(), thread_id, WINEVENT_OUTOFCONTEXT);
+}
+
+void DialogWatcher::UnwatchOwnProcessThread() {
+    if (own_thread_hook_) {
+        UnhookWinEvent(own_thread_hook_);
+        own_thread_hook_ = nullptr;
+    }
+}
+
 void DialogWatcher::InspectExplicitHwnd(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
-    InspectAndPostHwnd(hwnd, true);
+    InspectAndPostHwnd(hwnd, true, true);
 }
 
 void CALLBACK DialogWatcher::WinEventProc(HWINEVENTHOOK,
@@ -658,12 +827,13 @@ void DialogWatcher::ProcessCoalescedInspections() {
     }
 }
 
-void DialogWatcher::InspectAndPostHwnd(HWND hwnd, bool from_dialog_start) {
+void DialogWatcher::InspectAndPostHwnd(HWND hwnd, bool from_dialog_start, bool is_explicit_test) {
     if (!controller_hwnd_ || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
         return;
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
+    const bool is_own_process = (pid == GetCurrentProcessId());
 
     const std::string cls = GetWindowClassUtf8(hwnd);
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -700,6 +870,7 @@ void DialogWatcher::InspectAndPostHwnd(HWND hwnd, bool from_dialog_start) {
     ev->dialog_hwnd = hwnd;
     ev->pid = pid;
     ev->is_in_window_uia = false;
+    ev->is_explicit_test = is_explicit_test || is_own_process;
     ev->candidate = std::move(cand);
 
     if (!PostMessageW(controller_hwnd_, WM_APP_DIALOG_OPENED, 0, reinterpret_cast<LPARAM>(ev))) {
@@ -708,20 +879,23 @@ void DialogWatcher::InspectAndPostHwnd(HWND hwnd, bool from_dialog_start) {
 }
 
 DWORD WINAPI DialogWatcher::UiaThreadProc(LPVOID param) {
-    static_cast<DialogWatcher*>(param)->RunUiaLoop();
+    std::unique_ptr<std::shared_ptr<UiaSharedState>> state_holder(
+        static_cast<std::shared_ptr<UiaSharedState>*>(param));
+    if (state_holder && *state_holder) {
+        RunUiaLoop(*state_holder);
+    }
     return 0;
 }
 
-void DialogWatcher::RunUiaLoop() {
+void DialogWatcher::RunUiaLoop(std::shared_ptr<UiaSharedState> state) {
+    if (!state) return;
+
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_init = SUCCEEDED(hr);
     if (!com_init && hr != RPC_E_CHANGED_MODE) {
         DebugLog("UIA CoInitializeEx failed");
         return;
     }
-
-    UiaSharedState state;
-    state.Init(controller_hwnd_, uia_wake_event_);
 
     IUIAutomation* uia = nullptr;
     hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
@@ -731,28 +905,15 @@ void DialogWatcher::RunUiaLoop() {
         if (com_init) CoUninitialize();
         return;
     }
-    state.uia = uia;
+    state->uia = uia;
 
     IUIAutomationElement* root = nullptr;
     IUIAutomationCacheRequest* cache_req = nullptr;
     UiaWindowOpenedHandler* handler = nullptr;
 
-    VARIANT v_btn;
-    VariantInit(&v_btn);
-    v_btn.vt = VT_I4;
-    v_btn.lVal = UIA_ButtonControlTypeId;
-    uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v_btn, &state.button_cond);
-    VariantClear(&v_btn);
-
-    VARIANT v_tab;
-    VariantInit(&v_tab);
-    v_tab.vt = VT_I4;
-    v_tab.lVal = UIA_TabControlTypeId;
-    uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v_tab, &state.tab_cond);
-    VariantClear(&v_tab);
-
     bool subscribed = false;
-    if (SUCCEEDED(uia->GetRootElement(&root)) && root &&
+    if (!state->stopping.load(std::memory_order_acquire) &&
+        SUCCEEDED(uia->GetRootElement(&root)) && root &&
         SUCCEEDED(uia->CreateCacheRequest(&cache_req)) && cache_req) {
         cache_req->AddProperty(UIA_ProcessIdPropertyId);
         cache_req->AddProperty(UIA_ControlTypePropertyId);
@@ -763,10 +924,10 @@ void DialogWatcher::RunUiaLoop() {
         cache_req->AddProperty(UIA_WindowIsModalPropertyId);
         cache_req->AddProperty(UIA_RuntimeIdPropertyId);
         if (SUCCEEDED(cache_req->AddProperty(UIA_IsDialogPropertyId))) {
-            state.has_is_dialog_prop = true;
+            state->has_is_dialog_prop = true;
         }
 
-        handler = new UiaWindowOpenedHandler(&state);
+        handler = new UiaWindowOpenedHandler(state);
         const TreeScope subtree_scope = static_cast<TreeScope>(
             TreeScope_Element | TreeScope_Children | TreeScope_Descendants);
         if (SUCCEEDED(uia->AddAutomationEventHandler(UIA_Window_WindowOpenedEventId, root,
@@ -775,35 +936,39 @@ void DialogWatcher::RunUiaLoop() {
         }
     }
 
-    if (!subscribed) {
+    if (!subscribed && !state->stopping.load(std::memory_order_acquire)) {
         DebugLog("UIA AddAutomationEventHandler failed; continuing with Win32 hook only");
     }
 
-    HANDLE handles[2] = {uia_stop_event_, uia_wake_event_};
-    for (;;) {
+    HANDLE handles[2] = {state->stop_event, state->wake_event};
+    while (!state->stopping.load(std::memory_order_acquire)) {
         bool has_active = false;
-        EnterCriticalSection(&state.cs);
-        has_active = !state.in_window_dialogs.empty();
-        LeaveCriticalSection(&state.cs);
+        EnterCriticalSection(&state->cs);
+        has_active = !state->in_window_dialogs.empty();
+        LeaveCriticalSection(&state->cs);
 
         // Sleep INFINITE (0% CPU) when no in-window UIA dialog is open; poll 80ms only while active.
         const DWORD wait_ms = has_active ? 80 : INFINITE;
         const DWORD wait_res = WaitForMultipleObjects(2, handles, FALSE, wait_ms);
-        if (wait_res == WAIT_OBJECT_0) {
+        if (wait_res == WAIT_OBJECT_0 || state->stopping.load(std::memory_order_acquire)) {
             break;
         }
 
         // Snapshot current active in-window dialogs
         std::vector<TrackedUiaDialog> snapshot;
-        EnterCriticalSection(&state.cs);
-        snapshot = state.in_window_dialogs;
+        EnterCriticalSection(&state->cs);
+        snapshot = state->in_window_dialogs;
         for (auto& s : snapshot) {
             if (s.element) s.element->AddRef();
         }
-        LeaveCriticalSection(&state.cs);
+        LeaveCriticalSection(&state->cs);
 
         std::vector<uint64_t> closed_keys;
         for (auto& d : snapshot) {
+            if (state->stopping.load(std::memory_order_acquire)) {
+                if (d.element) d.element->Release();
+                continue;
+            }
             bool still_alive = false;
             RECT cur_rc{};
             if (d.element) {
@@ -815,23 +980,25 @@ void DialogWatcher::RunUiaLoop() {
                         still_alive = true;
                         if (new_r.left != d.last_rect.left || new_r.top != d.last_rect.top ||
                             new_r.right != d.last_rect.right || new_r.bottom != d.last_rect.bottom) {
-                            auto* upd = new DialogUpdateEvent();
-                            upd->key = d.key;
-                            upd->target_hwnd = d.target_hwnd;
-                            upd->rect = new_r;
-                            upd->dpi_scale = GetWindowDpiScale(d.target_hwnd);
-                            if (!PostMessageW(controller_hwnd_, WM_APP_DIALOG_UPDATED, 0,
-                                              reinterpret_cast<LPARAM>(upd))) {
-                                delete upd;
+                            if (!state->stopping.load(std::memory_order_acquire)) {
+                                auto* upd = new DialogUpdateEvent();
+                                upd->key = d.key;
+                                upd->target_hwnd = d.target_hwnd;
+                                upd->rect = new_r;
+                                upd->dpi_scale = GetWindowDpiScale(d.target_hwnd);
+                                if (!PostMessageW(state->controller_hwnd, WM_APP_DIALOG_UPDATED, 0,
+                                                  reinterpret_cast<LPARAM>(upd))) {
+                                    delete upd;
+                                }
                             }
-                            EnterCriticalSection(&state.cs);
-                            for (auto& live : state.in_window_dialogs) {
+                            EnterCriticalSection(&state->cs);
+                            for (auto& live : state->in_window_dialogs) {
                                 if (live.key == d.key) {
                                     live.last_rect = new_r;
                                     break;
                                 }
                             }
-                            LeaveCriticalSection(&state.cs);
+                            LeaveCriticalSection(&state->cs);
                         }
                     }
                 }
@@ -844,45 +1011,39 @@ void DialogWatcher::RunUiaLoop() {
             }
         }
 
-        if (!closed_keys.empty()) {
-            EnterCriticalSection(&state.cs);
+        if (!closed_keys.empty() && !state->stopping.load(std::memory_order_acquire)) {
+            EnterCriticalSection(&state->cs);
             for (uint64_t ck : closed_keys) {
-                for (auto it = state.in_window_dialogs.begin(); it != state.in_window_dialogs.end();) {
+                for (auto it = state->in_window_dialogs.begin(); it != state->in_window_dialogs.end();) {
                     if (it->key == ck) {
                         if (it->element) it->element->Release();
-                        it = state.in_window_dialogs.erase(it);
+                        it = state->in_window_dialogs.erase(it);
                     } else {
                         ++it;
                     }
                 }
-                auto* closed = new DialogClosedEvent{ck, nullptr};
-                if (!PostMessageW(controller_hwnd_, WM_APP_DIALOG_CLOSED, 0,
-                                  reinterpret_cast<LPARAM>(closed))) {
-                    delete closed;
+                if (!state->stopping.load(std::memory_order_acquire)) {
+                    auto* closed = new DialogClosedEvent{ck, nullptr};
+                    if (!PostMessageW(state->controller_hwnd, WM_APP_DIALOG_CLOSED, 0,
+                                      reinterpret_cast<LPARAM>(closed))) {
+                        delete closed;
+                    }
                 }
             }
-            LeaveCriticalSection(&state.cs);
+            LeaveCriticalSection(&state->cs);
         }
     }
 
-    state.stopping.store(true, std::memory_order_release);
+    state->stopping.store(true, std::memory_order_release);
     if (subscribed && root && handler) {
         uia->RemoveAutomationEventHandler(UIA_Window_WindowOpenedEventId, root, handler);
     }
-    state.ClearDialogs();
+    state->ClearDialogs();
     if (handler) handler->Release();
     if (cache_req) cache_req->Release();
     if (root) root->Release();
-    if (state.button_cond) {
-        state.button_cond->Release();
-        state.button_cond = nullptr;
-    }
-    if (state.tab_cond) {
-        state.tab_cond->Release();
-        state.tab_cond = nullptr;
-    }
     uia->Release();
-    state.uia = nullptr;
+    state->uia = nullptr;
 
     if (com_init) CoUninitialize();
 }

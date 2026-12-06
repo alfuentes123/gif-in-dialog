@@ -99,10 +99,15 @@ TEST_CASE(gif_compositor_memory_budget_subsamples_and_preserves_duration) {
     }
     // Each 10x10 frame = 400 bytes; 2000 byte budget -> max 5 frames (stride = 4)
     const auto anim = core::ComposeGifFrames(10, 10, many, 10, 10, 2000);
-    EXPECT_LE(anim.frames.size(), static_cast<size_t>(6));
+    EXPECT_EQ(anim.frames.size(), static_cast<size_t>(5));
     int total_ms = 0;
     for (const auto& f : anim.frames) {
+        EXPECT_EQ(f.delay_ms, 200);
         total_ms += f.delay_ms;
     }
     EXPECT_EQ(total_ms, 20 * 50);
+
+    // Oversized canvas dimensions are safely rejected
+    core::GifStreamCompositor invalid_comp(20000, 20000, 1, 128, 128);
+    EXPECT_FALSE(invalid_comp.IsValid());
 }

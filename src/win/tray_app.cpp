@@ -1,6 +1,7 @@
 #include "win/tray_app.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -62,13 +63,19 @@ TrayApp::~TrayApp() {
     watcher_.Stop();
     active_overlays_.clear();
     RemoveTrayIcon();
-    if (tray_icon_) {
-        DestroyIcon(tray_icon_);
-        tray_icon_ = nullptr;
-    }
     if (hwnd_) {
-        DestroyWindow(hwnd_);
+        DrainQueuedEvents(hwnd_);
+        if (IsWindow(hwnd_)) {
+            DestroyWindow(hwnd_);
+        }
         hwnd_ = nullptr;
+    }
+    if (tray_icon_) {
+        if (owns_tray_icon_) {
+            DestroyIcon(tray_icon_);
+        }
+        tray_icon_ = nullptr;
+        owns_tray_icon_ = false;
     }
 }
 
@@ -100,8 +107,11 @@ bool TrayApp::Initialize() {
     tray_icon_ = static_cast<HICON>(
         LoadImageW(instance_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
-    if (!tray_icon_) {
+    if (tray_icon_) {
+        owns_tray_icon_ = true;
+    } else {
         tray_icon_ = LoadIconW(nullptr, IDI_APPLICATION);
+        owns_tray_icon_ = false;
     }
 
     if (!cfg_.no_tray) {
@@ -151,8 +161,9 @@ void TrayApp::InitPathsAndConfig() {
         }
     }
 
-    cfg_ = core::AppConfig{};
-    const bool loaded = core::LoadConfigFile(config_path_, cfg_);
+    persisted_cfg_ = core::AppConfig{};
+    const bool loaded = core::LoadConfigFile(config_path_, persisted_cfg_);
+    cfg_ = persisted_cfg_;
     core::ApplyCliOverrides(cfg_, cli_opts_);
     if (!cfg_.debug_log_path.empty()) {
         SetDebugLogPath(cfg_.debug_log_path);
@@ -160,8 +171,11 @@ void TrayApp::InitPathsAndConfig() {
 
     resolved_gif_folder_ = ResolveGifFolderPath(cfg_.gif_folder);
     std::error_code ec;
+    const bool folder_existed = std::filesystem::exists(resolved_gif_folder_, ec);
     std::filesystem::create_directories(resolved_gif_folder_, ec);
-    BootstrapSampleGifs();
+    if (!loaded || !folder_existed) {
+        BootstrapSampleGifs();
+    }
 
     if (!loaded) {
         SaveCurrentConfig();
@@ -183,9 +197,16 @@ void TrayApp::BootstrapSampleGifs() {
     }
     for (const auto& entry : std::filesystem::directory_iterator(sample_dir, ec)) {
         if (entry.is_regular_file(ec)) {
-            const auto dst = resolved_gif_folder_ / entry.path().filename();
-            std::filesystem::copy_file(entry.path(), dst,
-                                       std::filesystem::copy_options::skip_existing, ec);
+            const auto ext = entry.path().extension().native();
+            const bool is_gif = ext.size() == 4 && ext[0] == L'.' &&
+                                (ext[1] == L'g' || ext[1] == L'G') &&
+                                (ext[2] == L'i' || ext[2] == L'I') &&
+                                (ext[3] == L'f' || ext[3] == L'F');
+            if (is_gif) {
+                const auto dst = resolved_gif_folder_ / entry.path().filename();
+                std::filesystem::copy_file(entry.path(), dst,
+                                           std::filesystem::copy_options::skip_existing, ec);
+            }
         }
     }
 }
@@ -195,14 +216,15 @@ void TrayApp::SaveCurrentConfig() {
     if (!config_path_.parent_path().empty()) {
         std::filesystem::create_directories(config_path_.parent_path(), ec);
     }
-    core::SaveConfigFile(config_path_, cfg_);
+    core::SaveConfigFile(config_path_, persisted_cfg_);
 }
 
 void TrayApp::ReloadConfigAndGifs() {
-    core::AppConfig next_cfg;
-    core::LoadConfigFile(config_path_, next_cfg);
-    core::ApplyCliOverrides(next_cfg, cli_opts_);
-    cfg_ = std::move(next_cfg);
+    core::AppConfig next_persisted;
+    core::LoadConfigFile(config_path_, next_persisted);
+    persisted_cfg_ = std::move(next_persisted);
+    cfg_ = persisted_cfg_;
+    core::ApplyCliOverrides(cfg_, cli_opts_);
     if (!cfg_.debug_log_path.empty()) {
         SetDebugLogPath(cfg_.debug_log_path);
     }
@@ -341,7 +363,12 @@ void TrayApp::ShowContextMenu() {
             OnToggleAutoStart();
             break;
         case kCmdExit:
-            DestroyWindow(hwnd_);
+            watcher_.Stop();
+            active_overlays_.clear();
+            if (hwnd_) {
+                DrainQueuedEvents(hwnd_);
+                DestroyWindow(hwnd_);
+            }
             PostQuitMessage(0);
             break;
         default:
@@ -349,14 +376,36 @@ void TrayApp::ShowContextMenu() {
     }
 }
 
+void TrayApp::UntrackOverlay(const ActiveOverlay& ov) {
+    if (ov.dialog_hwnd) {
+        watcher_.RemoveTrackedHwnd(ov.dialog_hwnd);
+    }
+    if (ov.is_in_window_uia) {
+        watcher_.RemoveTrackedUiaDialog(ov.key);
+    }
+}
+
+void TrayApp::DrainQueuedEvents(HWND hwnd) {
+    if (!hwnd) return;
+    MSG m{};
+    while (PeekMessageW(&m, hwnd, WM_APP_DIALOG_OPENED, WM_APP_DIALOG_CLOSED, PM_REMOVE)) {
+        if (m.message == WM_APP_DIALOG_OPENED) {
+            delete reinterpret_cast<DetectedDialogEvent*>(m.lParam);
+        } else if (m.message == WM_APP_DIALOG_UPDATED) {
+            delete reinterpret_cast<DialogUpdateEvent*>(m.lParam);
+        } else if (m.message == WM_APP_DIALOG_CLOSED) {
+            delete reinterpret_cast<DialogClosedEvent*>(m.lParam);
+        }
+    }
+}
+
 void TrayApp::OnToggleEnabled() {
     cfg_.enabled = !cfg_.enabled;
+    persisted_cfg_.enabled = cfg_.enabled;
     SaveCurrentConfig();
     if (!cfg_.enabled) {
         for (const auto& kv : active_overlays_) {
-            if (kv.second.dialog_hwnd) {
-                watcher_.RemoveTrackedHwnd(kv.second.dialog_hwnd);
-            }
+            UntrackOverlay(kv.second);
         }
         active_overlays_.clear();
         UpdateWatchdogTimer();
@@ -366,6 +415,8 @@ void TrayApp::OnToggleEnabled() {
 
 void TrayApp::OnSetDetectionMode(core::DetectionMode mode) {
     cfg_.detection_mode = mode;
+    persisted_cfg_.detection_mode = mode;
+    cli_opts_.has_mode = false;
     SaveCurrentConfig();
 }
 
@@ -379,7 +430,10 @@ void TrayApp::OnSelectGifFolder() {
         return;
     }
     resolved_gif_folder_ = std::filesystem::path(*picked);
-    cfg_.gif_folder = WideToUtf8(resolved_gif_folder_.wstring());
+    const std::string utf8_folder = WideToUtf8(resolved_gif_folder_.wstring());
+    cfg_.gif_folder = utf8_folder;
+    persisted_cfg_.gif_folder = utf8_folder;
+    cli_opts_.has_gif_folder = false;
     picker_.SetFolder(resolved_gif_folder_);
     SaveCurrentConfig();
     UpdateTrayTooltip();
@@ -401,7 +455,7 @@ void TrayApp::OnEditConfig() {
 DWORD WINAPI TrayApp::TestDialogThreadProc(LPVOID param) {
     HWND ctrl = static_cast<HWND>(param);
     MessageBoxW(nullptr,
-                L"Here is a sample confirmation dialog!\n\nA small random GIF should appear on its right side and vanish when you close this box.",
+                L"Here is a sample confirmation dialog!\n\nA small random GIF should appear beside it, move with it, and vanish when you close this box.",
                 kTestDialogTitle,
                 MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
     if (ctrl && IsWindow(ctrl)) {
@@ -417,16 +471,15 @@ void TrayApp::TriggerTestDialog() {
         }
         return;
     }
-    if (!cfg_.enabled) {
-        cfg_.enabled = true;
-        UpdateTrayTooltip();
-    }
     test_dialog_running_ = true;
     test_dialog_hwnd_ = nullptr;
     test_find_attempts_ = 0;
 
-    HANDLE th = CreateThread(nullptr, 0, TestDialogThreadProc, hwnd_, 0, nullptr);
+    DWORD tid = 0;
+    HANDLE th = CreateThread(nullptr, 0, TestDialogThreadProc, hwnd_, CREATE_SUSPENDED, &tid);
     if (th) {
+        watcher_.WatchOwnProcessThread(tid);
+        ResumeThread(th);
         CloseHandle(th);
         SetTimer(hwnd_, kTestFindTimerId, 30, nullptr);
     } else {
@@ -443,6 +496,10 @@ bool TrayApp::IsDuplicateCandidate(const DetectedDialogEvent& ev) const {
         if (ev.dialog_hwnd && existing.dialog_hwnd == ev.dialog_hwnd) {
             return true;
         }
+        if (ev.target_hwnd && existing.target_hwnd == ev.target_hwnd &&
+            (existing.dialog_hwnd == ev.target_hwnd || ev.dialog_hwnd == existing.target_hwnd)) {
+            return true;
+        }
         if (ev.pid != 0 && existing.pid == ev.pid &&
             RectOverlapRatio(existing.dialog_rect, ev.candidate.rect) > 0.80) {
             return true;
@@ -452,11 +509,16 @@ bool TrayApp::IsDuplicateCandidate(const DetectedDialogEvent& ev) const {
 }
 
 void TrayApp::OnDialogOpened(std::unique_ptr<DetectedDialogEvent> ev) {
-    if (!ev || !cfg_.enabled) return;
+    if (!ev) return;
+    if (!cfg_.enabled && !ev->is_explicit_test) return;
     if (active_overlays_.size() >= kMaxActiveOverlays) return;
     if (IsDuplicateCandidate(*ev)) return;
 
-    const auto cls_res = core::ClassifyDialog(ev->candidate, cfg_);
+    core::AppConfig eval_cfg = cfg_;
+    if (ev->is_explicit_test) {
+        eval_cfg.enabled = true;
+    }
+    const auto cls_res = core::ClassifyDialog(ev->candidate, eval_cfg);
     DebugLog("Candidate title=\"" + ev->candidate.title + "\" cls=" + ev->candidate.class_name +
              " proc=" + ev->candidate.process_name +
              " btns=" + std::to_string(ev->candidate.button_count) +
@@ -486,13 +548,16 @@ void TrayApp::OnDialogOpened(std::unique_ptr<DetectedDialogEvent> ev) {
             UpdateTrayTooltip();
             return;
         }
-        int nat_w = 0, nat_h = 0;
-        if (!ProbeGifDimensionsWithWic(gif_path->wstring(), nat_w, nat_h)) {
-            continue;
-        }
-        placement = core::ComputeOverlayPlacement(
-            ev->candidate.rect, work_area, nat_w, nat_h, ev->candidate.dpi_scale, popt);
-        if (LoadGifWithWic(gif_path->wstring(), placement.rect.width(), placement.rect.height(), anim)) {
+        const bool ok = LoadGifWithWicSized(
+            gif_path->wstring(),
+            [&](int nat_w, int nat_h, int& tw, int& th) {
+                placement = core::ComputeOverlayPlacement(
+                    ev->candidate.rect, work_area, nat_w, nat_h, ev->candidate.dpi_scale, popt);
+                tw = placement.rect.width();
+                th = placement.rect.height();
+            },
+            anim);
+        if (ok) {
             loaded_ok = true;
             break;
         }
@@ -502,13 +567,26 @@ void TrayApp::OnDialogOpened(std::unique_ptr<DetectedDialogEvent> ev) {
         return;
     }
 
+    if (ev->is_in_window_uia) {
+        if (!watcher_.AddTrackedUiaDialog(ev->key, ev->target_hwnd, ev->uia_element,
+                                          ev->candidate.rect, ev->candidate.dpi_scale)) {
+            return;
+        }
+    }
+
     auto overlay = std::make_unique<GifOverlayWindow>();
     if (!overlay->CreateAndShow(instance_, std::move(anim), placement.rect, ev->target_hwnd)) {
+        if (ev->is_in_window_uia) {
+            watcher_.RemoveTrackedUiaDialog(ev->key);
+        }
         return;
     }
 
     if (ev->dialog_hwnd) {
         watcher_.AddTrackedHwnd(ev->dialog_hwnd);
+        if (ev->is_explicit_test) {
+            test_dialog_hwnd_ = ev->dialog_hwnd;
+        }
     }
 
     ActiveOverlay entry;
@@ -539,7 +617,7 @@ void TrayApp::OnDialogUpdated(std::unique_ptr<DialogUpdateEvent> ev) {
     const int gh = it->second.overlay->GifHeight();
     core::PlacementOptions popt;
     popt.preferred_side = cfg_.preferred_side;
-    popt.gap_px = static_cast<int>(cfg_.gap_px * std::max(0.5, ev->dpi_scale));
+    popt.gap_px = static_cast<int>(std::lround(cfg_.gap_px * std::max(0.5, ev->dpi_scale)));
     popt.min_size_px = std::max(gw, gh);
     popt.max_size_px = std::max(gw, gh);
     popt.match_dialog_height = false;
@@ -561,9 +639,7 @@ void TrayApp::OnDialogClosed(std::unique_ptr<DialogClosedEvent> ev) {
         }
     }
     if (it != active_overlays_.end()) {
-        if (it->second.dialog_hwnd) {
-            watcher_.RemoveTrackedHwnd(it->second.dialog_hwnd);
-        }
+        UntrackOverlay(it->second);
         active_overlays_.erase(it);
         UpdateWatchdogTimer();
     }
@@ -587,9 +663,7 @@ void TrayApp::RunWatchdog() {
     for (uint64_t key : stale) {
         auto it = active_overlays_.find(key);
         if (it != active_overlays_.end()) {
-            if (it->second.dialog_hwnd) {
-                watcher_.RemoveTrackedHwnd(it->second.dialog_hwnd);
-            }
+            UntrackOverlay(it->second);
             active_overlays_.erase(it);
         }
     }
@@ -663,6 +737,7 @@ LRESULT TrayApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_TEST_FINISHED:
             KillTimer(hwnd, kTestFindTimerId);
+            watcher_.UnwatchOwnProcessThread();
             if (test_dialog_hwnd_) {
                 auto ev = std::make_unique<DialogClosedEvent>();
                 ev->key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(test_dialog_hwnd_));
@@ -674,7 +749,7 @@ LRESULT TrayApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_TIMER:
-            if (wp == 101) {
+            if (wp == DialogWatcher::kInspectCoalesceTimerId) {
                 watcher_.ProcessCoalescedInspections();
                 return 0;
             }
@@ -702,10 +777,19 @@ LRESULT TrayApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case WM_DESTROY:
+            KillTimer(hwnd, DialogWatcher::kInspectCoalesceTimerId);
             KillTimer(hwnd, kWatchdogTimerId);
             KillTimer(hwnd, kTestFindTimerId);
             RemoveTrayIcon();
+            DrainQueuedEvents(hwnd);
             return 0;
+
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (hwnd_ == hwnd) {
+                hwnd_ = nullptr;
+            }
+            break;
 
         default:
             break;

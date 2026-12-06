@@ -65,6 +65,8 @@ private:
     void OnForegroundChanged();
     void RunWatchdog();
     void UpdateWatchdogTimer();
+    void UntrackOverlay(const ActiveOverlay& ov);
+    static void DrainQueuedEvents(HWND hwnd);
 
     bool IsDuplicateCandidate(const DetectedDialogEvent& ev) const;
     std::filesystem::path ResolveGifFolderPath(const std::string& raw) const;
@@ -79,6 +81,7 @@ private:
 
     HINSTANCE instance_ = nullptr;
     core::CliOptions cli_opts_;
+    core::AppConfig persisted_cfg_;
     core::AppConfig cfg_;
     core::GifPicker picker_;
     DialogWatcher watcher_;
@@ -89,6 +92,7 @@ private:
 
     HWND hwnd_ = nullptr;
     HICON tray_icon_ = nullptr;
+    bool owns_tray_icon_ = false;
     UINT wm_taskbar_created_ = 0;
     bool tray_added_ = false;
 

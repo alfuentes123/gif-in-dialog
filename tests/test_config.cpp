@@ -110,12 +110,28 @@ TEST_CASE(config_save_and_load_file) {
     core::AppConfig cfg;
     cfg.max_gif_size_px = 96;
     cfg.gap_px = 14;
-    EXPECT_TRUE(core::SaveConfigFile(tmp.string(), cfg));
+    EXPECT_TRUE(core::SaveConfigFile(tmp, cfg));
 
     core::AppConfig loaded;
-    EXPECT_TRUE(core::LoadConfigFile(tmp.string(), loaded));
+    EXPECT_TRUE(core::LoadConfigFile(tmp, loaded));
     EXPECT_EQ(loaded.max_gif_size_px, 96);
     EXPECT_EQ(loaded.gap_px, 14);
 
     std::filesystem::remove(tmp, ec);
+}
+
+TEST_CASE(config_quotes_hash_semicolon_and_csv_commas) {
+    core::AppConfig orig;
+    orig.gif_folder = "C:\\Users\\Alice\\GIFs #1 ; Reactions";
+    orig.exclude_titles = {"save, exit", "note #2", "plain"};
+
+    const std::string ini = core::SerializeConfigIni(orig);
+    core::AppConfig parsed;
+    EXPECT_TRUE(core::ParseConfigIni(ini, parsed));
+
+    EXPECT_EQ(parsed.gif_folder, orig.gif_folder);
+    EXPECT_EQ(parsed.exclude_titles.size(), static_cast<size_t>(3));
+    EXPECT_EQ(parsed.exclude_titles[0], std::string("save, exit"));
+    EXPECT_EQ(parsed.exclude_titles[1], std::string("note #2"));
+    EXPECT_EQ(parsed.exclude_titles[2], std::string("plain"));
 }
