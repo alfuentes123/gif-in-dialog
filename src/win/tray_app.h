@@ -16,6 +16,9 @@
 
 namespace win {
 
+struct GifLoadSharedState;
+struct GifLoadResult;
+
 class TrayApp {
 public:
     TrayApp(HINSTANCE instance, core::CliOptions cli_opts);
@@ -38,13 +41,25 @@ private:
         std::unique_ptr<GifOverlayWindow> overlay;
     };
 
+    struct PendingLoad {
+        uint64_t request_id = 0;
+        std::unique_ptr<DetectedDialogEvent> event;
+    };
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     void InitPathsAndConfig();
     void BootstrapSampleGifs();
     void ReloadConfigAndGifs();
+    void ReloadPersistedFromDisk();
+    void ApplyPersistedToRuntime(bool force_rescan);
     void SaveCurrentConfig();
+
+    void StartGifLoader();
+    void StopGifLoader();
+    static DWORD WINAPI GifLoaderThreadProc(LPVOID param);
+    static void RunGifLoaderLoop(std::shared_ptr<GifLoadSharedState> state);
 
     bool AddTrayIcon();
     void UpdateTrayTooltip();
@@ -60,6 +75,7 @@ private:
     void OnToggleAutoStart();
 
     void OnDialogOpened(std::unique_ptr<DetectedDialogEvent> ev);
+    void OnGifLoaded(std::unique_ptr<GifLoadResult> res);
     void OnDialogUpdated(std::unique_ptr<DialogUpdateEvent> ev);
     void OnDialogClosed(std::unique_ptr<DialogClosedEvent> ev);
     void OnForegroundChanged();
@@ -75,9 +91,11 @@ private:
 
     static constexpr UINT WM_APP_TRAY_ICON = WM_APP + 1;
     static constexpr UINT WM_APP_TEST_FINISHED = WM_APP + 20;
+    static constexpr UINT WM_APP_GIF_LOADED = WM_APP + 21;
     static constexpr UINT_PTR kWatchdogTimerId = 201;
     static constexpr UINT_PTR kTestFindTimerId = 202;
     static constexpr size_t kMaxActiveOverlays = 4;
+    static constexpr ULONGLONG kGifRescanCooldownMs = 5000;
 
     HINSTANCE instance_ = nullptr;
     core::CliOptions cli_opts_;
@@ -97,6 +115,13 @@ private:
     bool tray_added_ = false;
 
     std::unordered_map<uint64_t, ActiveOverlay> active_overlays_;
+    std::unordered_map<uint64_t, PendingLoad> pending_loads_;
+
+    std::shared_ptr<GifLoadSharedState> loader_state_;
+    HANDLE loader_thread_ = nullptr;
+    uint64_t next_load_request_id_ = 0;
+    uint64_t gif_folder_gen_ = 0;
+    ULONGLONG last_gif_scan_tick_ = 0;
 
     HWND test_dialog_hwnd_ = nullptr;
     bool test_dialog_running_ = false;
