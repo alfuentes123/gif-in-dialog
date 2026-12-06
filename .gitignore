@@ -1,0 +1,7 @@
+build*/
+*.o
+*.obj
+.vs/
+config.ini
+*.log
+dist/
