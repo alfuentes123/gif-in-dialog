@@ -2,6 +2,8 @@
 
 A tiny Windows tray app that pops up a small random GIF next to confirmation and alert dialogs. It moves with the dialog and vanishes as soon as the dialog closes.
 
+<img width="571" height="265" alt="Screenshot 2026-12-05 224228" src="https://github.com/user-attachments/assets/a8f57344-e322-4caf-bd4c-07c365a56de2" />
+
 ## Usage
 
 1. Put `gif-in-dialog.exe` next to a `gifs/` folder (a couple of sample GIFs are included).
