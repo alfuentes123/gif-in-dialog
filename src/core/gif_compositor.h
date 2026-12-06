@@ -47,6 +47,37 @@ std::vector<uint8_t> ResizeAndPremultiplyBgra(const uint8_t* src_bgra,
                                               int dst_w,
                                               int dst_h);
 
+// Streaming compositor that composites one raw GIF frame at a time without buffering
+// all unscaled frames in memory simultaneously.
+class GifStreamCompositor {
+public:
+    GifStreamCompositor(int logical_w,
+                        int logical_h,
+                        size_t total_frame_count,
+                        int target_w,
+                        int target_h,
+                        size_t max_memory_bytes = 16 * 1024 * 1024);
+
+    bool IsValid() const { return valid_; }
+    void PushFrame(const RawGifFrame& rf);
+    AnimatedGif Finish();
+
+private:
+    static constexpr int kMaxCanvasDim = 8192;
+
+    bool valid_ = false;
+    int logical_w_ = 0;
+    int logical_h_ = 0;
+    int target_w_ = 0;
+    int target_h_ = 0;
+    size_t stride_ = 1;
+    size_t frame_index_ = 0;
+
+    std::vector<uint8_t> canvas_;
+    std::vector<uint8_t> prev_canvas_;
+    AnimatedGif result_;
+};
+
 // Composites raw GIF frames honoring disposal modes and outputs scaled premultiplied BGRA frames.
 AnimatedGif ComposeGifFrames(int logical_w,
                              int logical_h,

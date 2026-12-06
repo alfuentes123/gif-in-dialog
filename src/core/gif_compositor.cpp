@@ -154,98 +154,128 @@ std::vector<uint8_t> ResizeAndPremultiplyBgra(const uint8_t* src_bgra,
     return out;
 }
 
+GifStreamCompositor::GifStreamCompositor(int logical_w,
+                                         int logical_h,
+                                         size_t total_frame_count,
+                                         int target_w,
+                                         int target_h,
+                                         size_t max_memory_bytes) {
+    if (total_frame_count == 0 || logical_w <= 0 || logical_h <= 0 ||
+        logical_w > kMaxCanvasDim || logical_h > kMaxCanvasDim) {
+        return;
+    }
+    if (target_w <= 0) target_w = logical_w;
+    if (target_h <= 0) target_h = logical_h;
+    if (target_w > kMaxCanvasDim || target_h > kMaxCanvasDim) {
+        return;
+    }
+
+    logical_w_ = logical_w;
+    logical_h_ = logical_h;
+    target_w_ = target_w;
+    target_h_ = target_h;
+
+    result_.logical_width = logical_w_;
+    result_.logical_height = logical_h_;
+    result_.target_width = target_w_;
+    result_.target_height = target_h_;
+
+    const size_t frame_bytes = static_cast<size_t>(target_w_) * target_h_ * 4;
+    const size_t budget = std::max(frame_bytes, max_memory_bytes);
+    const size_t max_kept_frames = std::max<size_t>(1, budget / std::max<size_t>(1, frame_bytes));
+    stride_ = (total_frame_count > max_kept_frames)
+                  ? (total_frame_count + max_kept_frames - 1) / max_kept_frames
+                  : 1;
+
+    result_.frames.reserve(std::min(total_frame_count, max_kept_frames));
+    canvas_.assign(static_cast<size_t>(logical_w_) * logical_h_ * 4, 0);
+    valid_ = true;
+}
+
+void GifStreamCompositor::PushFrame(const RawGifFrame& rf) {
+    if (!valid_) return;
+
+    if (rf.disposal == GifDisposal::RestorePrevious) {
+        prev_canvas_ = canvas_;
+    }
+
+    // Composite sub-rect onto canvas
+    if (rf.width > 0 && rf.height > 0 &&
+        rf.bgra.size() >= static_cast<size_t>(rf.width) * rf.height * 4) {
+        for (int sy = 0; sy < rf.height; ++sy) {
+            const int cy = rf.top + sy;
+            if (cy < 0 || cy >= logical_h_) continue;
+            for (int sx = 0; sx < rf.width; ++sx) {
+                const int cx = rf.left + sx;
+                if (cx < 0 || cx >= logical_w_) continue;
+                const uint8_t* src_px = &rf.bgra[(static_cast<size_t>(sy) * rf.width + sx) * 4];
+                uint8_t* dst_px = &canvas_[(static_cast<size_t>(cy) * logical_w_ + cx) * 4];
+                AlphaBlendOver(dst_px, src_px);
+            }
+        }
+    }
+
+    const int delay = NormalizeGifDelayMs(rf.delay_ms);
+    if (frame_index_ % stride_ == 0 || result_.frames.empty()) {
+        ComposedFrame cf;
+        cf.width = target_w_;
+        cf.height = target_h_;
+        cf.delay_ms = delay;
+        cf.pbgra = ResizeAndPremultiplyBgra(canvas_.data(), logical_w_, logical_h_, target_w_, target_h_);
+        result_.frames.push_back(std::move(cf));
+    } else {
+        auto& prev_kept = result_.frames.back();
+        prev_kept.delay_ms = std::clamp(prev_kept.delay_ms + delay, 20, 10000);
+    }
+
+    // Apply disposal after capturing this frame
+    if (rf.disposal == GifDisposal::RestoreBackground) {
+        const int x0 = std::max(0, rf.left);
+        const int y0 = std::max(0, rf.top);
+        const int x1 = std::min(logical_w_, rf.left + rf.width);
+        const int y1 = std::min(logical_h_, rf.top + rf.height);
+        for (int cy = y0; cy < y1; ++cy) {
+            for (int cx = x0; cx < x1; ++cx) {
+                uint8_t* px = &canvas_[(static_cast<size_t>(cy) * logical_w_ + cx) * 4];
+                px[0] = px[1] = px[2] = px[3] = 0;
+            }
+        }
+    } else if (rf.disposal == GifDisposal::RestorePrevious) {
+        if (!prev_canvas_.empty()) {
+            canvas_ = prev_canvas_;
+        }
+    }
+
+    ++frame_index_;
+}
+
+AnimatedGif GifStreamCompositor::Finish() {
+    valid_ = false;
+    canvas_.clear();
+    prev_canvas_.clear();
+    return std::move(result_);
+}
+
 AnimatedGif ComposeGifFrames(int logical_w,
                              int logical_h,
                              const std::vector<RawGifFrame>& raw_frames,
                              int target_w,
                              int target_h,
                              size_t max_memory_bytes) {
-    AnimatedGif result;
     if (raw_frames.empty()) {
-        return result;
+        return {};
     }
     if (logical_w <= 0) logical_w = raw_frames[0].width;
     if (logical_h <= 0) logical_h = raw_frames[0].height;
-    if (logical_w <= 0 || logical_h <= 0) {
-        return result;
+
+    GifStreamCompositor comp(logical_w, logical_h, raw_frames.size(), target_w, target_h, max_memory_bytes);
+    if (!comp.IsValid()) {
+        return {};
     }
-    if (target_w <= 0) target_w = logical_w;
-    if (target_h <= 0) target_h = logical_h;
-
-    result.logical_width = logical_w;
-    result.logical_height = logical_h;
-    result.target_width = target_w;
-    result.target_height = target_h;
-
-    const size_t frame_bytes = static_cast<size_t>(target_w) * target_h * 4;
-    const size_t budget = std::max(frame_bytes, max_memory_bytes);
-    const size_t max_kept_frames = std::max<size_t>(1, budget / std::max<size_t>(1, frame_bytes));
-    const size_t stride = (raw_frames.size() > max_kept_frames)
-                              ? (raw_frames.size() + max_kept_frames - 1) / max_kept_frames
-                              : 1;
-
-    std::vector<uint8_t> canvas(static_cast<size_t>(logical_w) * logical_h * 4, 0);
-    std::vector<uint8_t> prev_canvas;
-
-    int accumulated_delay = 0;
-
-    for (size_t idx = 0; idx < raw_frames.size(); ++idx) {
-        const RawGifFrame& rf = raw_frames[idx];
-        if (rf.disposal == GifDisposal::RestorePrevious) {
-            prev_canvas = canvas;
-        }
-
-        // Composite sub-rect onto canvas
-        if (rf.width > 0 && rf.height > 0 &&
-            rf.bgra.size() >= static_cast<size_t>(rf.width) * rf.height * 4) {
-            for (int sy = 0; sy < rf.height; ++sy) {
-                const int cy = rf.top + sy;
-                if (cy < 0 || cy >= logical_h) continue;
-                for (int sx = 0; sx < rf.width; ++sx) {
-                    const int cx = rf.left + sx;
-                    if (cx < 0 || cx >= logical_w) continue;
-                    const uint8_t* src_px = &rf.bgra[(static_cast<size_t>(sy) * rf.width + sx) * 4];
-                    uint8_t* dst_px = &canvas[(static_cast<size_t>(cy) * logical_w + cx) * 4];
-                    AlphaBlendOver(dst_px, src_px);
-                }
-            }
-        }
-
-        accumulated_delay += NormalizeGifDelayMs(rf.delay_ms);
-
-        const bool keep_this = (idx % stride == 0) || (idx + 1 == raw_frames.size());
-        if (keep_this) {
-            ComposedFrame cf;
-            cf.width = target_w;
-            cf.height = target_h;
-            cf.delay_ms = std::clamp(accumulated_delay, 20, 10000);
-            cf.pbgra = ResizeAndPremultiplyBgra(canvas.data(), logical_w, logical_h, target_w, target_h);
-            result.frames.push_back(std::move(cf));
-            accumulated_delay = 0;
-        } else if (idx + 1 < raw_frames.size()) {
-            // Delay carries into next kept frame unless loop ends; if last frame, handled above
-        }
-
-        // Apply disposal after capturing this frame
-        if (rf.disposal == GifDisposal::RestoreBackground) {
-            const int x0 = std::max(0, rf.left);
-            const int y0 = std::max(0, rf.top);
-            const int x1 = std::min(logical_w, rf.left + rf.width);
-            const int y1 = std::min(logical_h, rf.top + rf.height);
-            for (int cy = y0; cy < y1; ++cy) {
-                for (int cx = x0; cx < x1; ++cx) {
-                    uint8_t* px = &canvas[(static_cast<size_t>(cy) * logical_w + cx) * 4];
-                    px[0] = px[1] = px[2] = px[3] = 0;
-                }
-            }
-        } else if (rf.disposal == GifDisposal::RestorePrevious) {
-            if (!prev_canvas.empty()) {
-                canvas = prev_canvas;
-            }
-        }
+    for (const RawGifFrame& rf : raw_frames) {
+        comp.PushFrame(rf);
     }
-
-    return result;
+    return comp.Finish();
 }
 
 }  // namespace core

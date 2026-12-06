@@ -67,18 +67,28 @@ if(WIN32)
     target_compile_definitions(gif-in-dialog PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 
     if(MINGW)
-        target_compile_options(gif_in_dialog_core PRIVATE -Os -ffunction-sections -fdata-sections)
-        target_compile_options(gif-in-dialog PRIVATE -Os -ffunction-sections -fdata-sections -Wall -Wextra)
+        target_compile_options(gif_in_dialog_core PRIVATE
+            $<$<NOT:$<CONFIG:Debug>>:-Os>
+            -ffunction-sections
+            -fdata-sections
+        )
+        target_compile_options(gif-in-dialog PRIVATE
+            $<$<NOT:$<CONFIG:Debug>>:-Os>
+            -ffunction-sections
+            -fdata-sections
+            -Wall
+            -Wextra
+        )
         target_link_options(gif-in-dialog PRIVATE
             -static
             -static-libgcc
             -static-libstdc++
             -mwindows
             -Wl,--gc-sections
-            -s
+            $<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-s>
         )
     elseif(MSVC)
-        target_compile_options(gif-in-dialog PRIVATE /O2 /W4 /utf-8)
-        target_link_options(gif-in-dialog PRIVATE /SUBSYSTEM:WINDOWS)
+        target_compile_options(gif-in-dialog PRIVATE /W4 /utf-8)
+        target_link_options(gif-in-dialog PRIVATE /SUBSYSTEM:WINDOWS /MANIFEST:NO)
     endif()
 endif()

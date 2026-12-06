@@ -66,22 +66,64 @@ bool ParseInt(const std::string& val, int& out, int min_v, int max_v) {
 
 std::vector<std::string> ParseCsvLower(const std::string& val) {
     std::vector<std::string> result;
-    std::stringstream ss(val);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        std::string cleaned = ToLowerAscii(Unquote(Trim(item)));
+    std::string current;
+    bool in_double = false;
+    bool in_single = false;
+
+    auto flush_item = [&]() {
+        std::string cleaned = ToLowerAscii(Unquote(Trim(current)));
+        current.clear();
         if (!cleaned.empty()) {
             result.push_back(std::move(cleaned));
         }
+    };
+
+    for (char ch : val) {
+        if (ch == '"' && !in_single) {
+            in_double = !in_double;
+            current.push_back(ch);
+        } else if (ch == '\'' && !in_double) {
+            in_single = !in_single;
+            current.push_back(ch);
+        } else if (ch == ',' && !in_double && !in_single) {
+            flush_item();
+        } else {
+            current.push_back(ch);
+        }
     }
+    flush_item();
     return result;
+}
+
+bool NeedsIniQuoting(const std::string& s, bool is_csv_item) {
+    if (s.empty()) return false;
+    if (std::isspace(static_cast<unsigned char>(s.front())) ||
+        std::isspace(static_cast<unsigned char>(s.back()))) {
+        return true;
+    }
+    for (char ch : s) {
+        if (ch == '#' || ch == ';' || ch == '\'' || (is_csv_item && ch == ',')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string FormatIniValue(const std::string& s, bool is_csv_item = false) {
+    if (!NeedsIniQuoting(s, is_csv_item)) {
+        return s;
+    }
+    if (s.find('"') == std::string::npos) {
+        return "\"" + s + "\"";
+    }
+    return "'" + s + "'";
 }
 
 std::string JoinCsv(const std::vector<std::string>& items) {
     std::string out;
     for (size_t i = 0; i < items.size(); ++i) {
         if (i > 0) out += ",";
-        out += items[i];
+        out += FormatIniValue(items[i], true);
     }
     return out;
 }
@@ -252,7 +294,7 @@ std::string SerializeConfigIni(const AppConfig& cfg) {
     out << "# Edit and save, then choose 'Reload Config & GIFs' from the tray menu.\n\n";
     out << "[general]\n";
     out << "# Folder containing .gif files (relative to gif-in-dialog.exe or an absolute path)\n";
-    out << "gif_folder = " << cfg.gif_folder << "\n";
+    out << "gif_folder = " << FormatIniValue(cfg.gif_folder) << "\n";
     out << "# all_alerts = small modal/alert & confirmation dialogs; confirmations_only = 2+ button confirm dialogs\n";
     out << "detection_mode = " << DetectionModeToString(cfg.detection_mode) << "\n";
     out << "enabled = " << (cfg.enabled ? "true" : "false") << "\n\n";

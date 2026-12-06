@@ -22,7 +22,7 @@ Uses only built-in Windows APIs (CMake + C++17):
 
 ```powershell
 # Windows (MSVC)
-cmake -S . -B build -DCMAKE_EXE_LINKER_FLAGS=/MANIFEST:NO
+cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```

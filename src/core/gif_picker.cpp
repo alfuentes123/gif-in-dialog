@@ -9,16 +9,22 @@ namespace core {
 namespace {
 
 bool IsGifExtension(const std::filesystem::path& p) {
-    std::string ext = p.extension().u8string();
-    for (char& ch : ext) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return ext == ".gif";
+    const auto ext_path = p.extension();
+    const auto& ext = ext_path.native();
+    return ext.size() == 4 &&
+           ext[0] == static_cast<std::filesystem::path::value_type>('.') &&
+           (ext[1] == static_cast<std::filesystem::path::value_type>('g') ||
+            ext[1] == static_cast<std::filesystem::path::value_type>('G')) &&
+           (ext[2] == static_cast<std::filesystem::path::value_type>('i') ||
+            ext[2] == static_cast<std::filesystem::path::value_type>('I')) &&
+           (ext[3] == static_cast<std::filesystem::path::value_type>('f') ||
+            ext[3] == static_cast<std::filesystem::path::value_type>('F'));
 }
 
 bool IsHiddenDotfile(const std::filesystem::path& p) {
-    const std::string name = p.filename().u8string();
-    return !name.empty() && name.front() == '.';
+    const auto name_path = p.filename();
+    const auto& name = name_path.native();
+    return !name.empty() && name.front() == static_cast<std::filesystem::path::value_type>('.');
 }
 
 }  // namespace

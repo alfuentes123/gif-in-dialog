@@ -94,16 +94,18 @@ bool ProbeGifDimensionsWithWic(const std::wstring& path, int& out_w, int& out_h)
     return out_w > 0 && out_h > 0;
 }
 
-bool LoadGifWithWic(const std::wstring& path,
-                    int target_w,
-                    int target_h,
-                    core::AnimatedGif& out_gif) {
+bool LoadGifWithWicSized(
+    const std::wstring& path,
+    const std::function<void(int logical_w, int logical_h, int& target_w, int& target_h)>& size_fn,
+    core::AnimatedGif& out_gif) {
+    constexpr UINT kMaxFrameDim = 8192;
+
     IWICImagingFactory* factory = CreateWicFactory();
     if (!factory) return false;
 
     IWICBitmapDecoder* decoder = nullptr;
     HRESULT hr = factory->CreateDecoderFromFilename(
-        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder);
+        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
     if (FAILED(hr) || !decoder) {
         factory->Release();
         return false;
@@ -119,15 +121,28 @@ bool LoadGifWithWic(const std::wstring& path,
     int logical_w = 0;
     int logical_h = 0;
     QueryLogicalDimensions(decoder, logical_w, logical_h);
-    if (logical_w <= 0 || logical_h <= 0) {
+    if (logical_w <= 0 || logical_h <= 0 ||
+        logical_w > static_cast<int>(kMaxFrameDim) || logical_h > static_cast<int>(kMaxFrameDim)) {
         decoder->Release();
         factory->Release();
         return false;
     }
 
-    std::vector<core::RawGifFrame> raw_frames;
-    raw_frames.reserve(frame_count);
+    int target_w = logical_w;
+    int target_h = logical_h;
+    if (size_fn) {
+        size_fn(logical_w, logical_h, target_w, target_h);
+    }
 
+    core::GifStreamCompositor compositor(logical_w, logical_h, frame_count, target_w, target_h);
+    if (!compositor.IsValid()) {
+        decoder->Release();
+        factory->Release();
+        return false;
+    }
+
+    // Reuse a single frame pixel buffer across iterations to cap peak memory
+    core::RawGifFrame rf;
     for (UINT i = 0; i < frame_count; ++i) {
         IWICBitmapFrameDecode* frame = nullptr;
         if (FAILED(decoder->GetFrame(i, &frame)) || !frame) {
@@ -135,9 +150,12 @@ bool LoadGifWithWic(const std::wstring& path,
         }
 
         UINT fw = 0, fh = 0;
-        frame->GetSize(&fw, &fh);
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 ||
+            fw > kMaxFrameDim || fh > kMaxFrameDim) {
+            frame->Release();
+            continue;
+        }
 
-        core::RawGifFrame rf;
         rf.left = 0;
         rf.top = 0;
         rf.width = static_cast<int>(fw);
@@ -164,13 +182,14 @@ bool LoadGifWithWic(const std::wstring& path,
             hr = conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
                                   WICBitmapDitherTypeNone, nullptr, 0.0,
                                   WICBitmapPaletteTypeCustom);
-            if (SUCCEEDED(hr) && fw > 0 && fh > 0) {
+            if (SUCCEEDED(hr)) {
                 const UINT stride = fw * 4;
-                rf.bgra.resize(static_cast<size_t>(stride) * fh);
+                const size_t byte_count = static_cast<size_t>(stride) * fh;
+                rf.bgra.resize(byte_count);
                 if (SUCCEEDED(conv->CopyPixels(nullptr, stride,
-                                               static_cast<UINT>(rf.bgra.size()),
+                                               static_cast<UINT>(byte_count),
                                                rf.bgra.data()))) {
-                    raw_frames.push_back(std::move(rf));
+                    compositor.PushFrame(rf);
                 }
             }
             conv->Release();
@@ -181,12 +200,21 @@ bool LoadGifWithWic(const std::wstring& path,
     decoder->Release();
     factory->Release();
 
-    if (raw_frames.empty()) {
-        return false;
-    }
-
-    out_gif = core::ComposeGifFrames(logical_w, logical_h, raw_frames, target_w, target_h);
+    out_gif = compositor.Finish();
     return !out_gif.frames.empty();
+}
+
+bool LoadGifWithWic(const std::wstring& path,
+                    int target_w,
+                    int target_h,
+                    core::AnimatedGif& out_gif) {
+    return LoadGifWithWicSized(
+        path,
+        [target_w, target_h](int, int, int& tw, int& th) {
+            tw = target_w;
+            th = target_h;
+        },
+        out_gif);
 }
 
 }  // namespace win

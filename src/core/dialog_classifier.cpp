@@ -190,6 +190,12 @@ std::string NormalizeButtonLabel(const std::string& raw) {
     std::string no_amp;
     no_amp.reserve(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
+        // Strip localized Win32 mnemonic suffix like "(&Y)" or "(&D)"
+        if (raw[i] == '(' && i + 3 < raw.size() && raw[i + 1] == '&' &&
+            std::isalnum(static_cast<unsigned char>(raw[i + 2])) && raw[i + 3] == ')') {
+            i += 3;
+            continue;
+        }
         if (raw[i] == '&') {
             if (i + 1 < raw.size() && raw[i + 1] == '&') {
                 no_amp.push_back('&');
@@ -201,11 +207,23 @@ std::string NormalizeButtonLabel(const std::string& raw) {
     }
 
     std::string out = ToLowerAscii(Trim(no_amp));
-    // Strip trailing ellipsis / punctuation often placed on Win32/XAML buttons
-    while (!out.empty() && (out.back() == '.' || out.back() == '!' || out.back() == ':')) {
-        out.pop_back();
+    // Strip trailing ASCII or UTF-8 ellipsis (U+2026) and punctuation often placed on buttons
+    for (;;) {
+        out = Trim(out);
+        if (!out.empty() && (out.back() == '.' || out.back() == '!' || out.back() == ':')) {
+            out.pop_back();
+            continue;
+        }
+        if (out.size() >= 3 &&
+            static_cast<unsigned char>(out[out.size() - 3]) == 0xE2 &&
+            static_cast<unsigned char>(out[out.size() - 2]) == 0x80 &&
+            static_cast<unsigned char>(out[out.size() - 1]) == 0xA6) {
+            out.erase(out.size() - 3);
+            continue;
+        }
+        break;
     }
-    return Trim(out);
+    return out;
 }
 
 ClassificationResult ClassifyDialog(const DialogCandidate& c, const AppConfig& cfg) {
