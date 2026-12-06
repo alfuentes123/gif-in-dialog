@@ -1,5 +1,7 @@
 #include "win/tray_app.h"
 
+#include <objbase.h>
+#include <oleauto.h>
 #include <uiautomation.h>
 
 #include <algorithm>

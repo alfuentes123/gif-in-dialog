@@ -80,3 +80,49 @@ TEST_CASE(gif_picker_empty_and_single_gif_edge_cases) {
 
     std::filesystem::remove_all(root, ec);
 }
+
+TEST_CASE(gif_picker_cached_candidates_and_scan_folder) {
+    const auto root = std::filesystem::temp_directory_path() / "gif_in_dialog_picker_cached";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    TouchFile(root / "a.gif");
+    TouchFile(root / "b.gif");
+    TouchFile(root / "c.gif");
+    TouchFile(root / ".hidden_dir" / "secret.gif");
+
+    core::GifPicker picker(123);
+    picker.SetFolder(root);
+    EXPECT_EQ(picker.Count(), static_cast<size_t>(3));
+
+    // Adding a file on disk should not be picked up until ApplyScannedFiles / Refresh
+    TouchFile(root / "d.gif");
+    auto cands = picker.PickCandidatesCached(3);
+    EXPECT_EQ(cands.size(), static_cast<size_t>(3));
+    EXPECT_EQ(picker.Count(), static_cast<size_t>(3));
+    EXPECT_TRUE(cands[0] != cands[1] && cands[1] != cands[2] && cands[0] != cands[2]);
+
+    // Consecutive PickCandidatesCached advances the primary pick without repeating cands[0]
+    auto cands2 = picker.PickCandidatesCached(3);
+    EXPECT_EQ(cands2.size(), static_cast<size_t>(3));
+    EXPECT_TRUE(cands2[0] != cands[0]);
+
+    // ScanFolder finds d.gif and skips hidden dot-directory
+    std::vector<std::filesystem::path> scanned;
+    EXPECT_TRUE(core::GifPicker::ScanFolder(root, scanned));
+    EXPECT_EQ(scanned.size(), static_cast<size_t>(4));
+    picker.ApplyScannedFiles(scanned);
+    EXPECT_EQ(picker.Count(), static_cast<size_t>(4));
+
+    // MarkPicked prevents immediate back-to-back repeat after bag refill
+    picker.MarkPicked(scanned[0]);
+    auto next = picker.NextGifCached();
+    EXPECT_TRUE(next.has_value());
+    EXPECT_TRUE(*next != scanned[0]);
+
+    // Missing directory is a valid empty scan
+    EXPECT_TRUE(core::GifPicker::ScanFolder(root / "does_not_exist", scanned));
+    EXPECT_TRUE(scanned.empty());
+
+    std::filesystem::remove_all(root, ec);
+}

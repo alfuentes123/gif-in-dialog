@@ -2,6 +2,7 @@
 #include "test_runner.h"
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -134,4 +135,21 @@ TEST_CASE(config_quotes_hash_semicolon_and_csv_commas) {
     EXPECT_EQ(parsed.exclude_titles[0], std::string("save, exit"));
     EXPECT_EQ(parsed.exclude_titles[1], std::string("note #2"));
     EXPECT_EQ(parsed.exclude_titles[2], std::string("plain"));
+}
+
+TEST_CASE(config_empty_and_whitespace_return_false_comments_return_true) {
+    core::AppConfig cfg;
+    EXPECT_FALSE(core::ParseConfigIni("", cfg));
+    EXPECT_FALSE(core::ParseConfigIni("   \r\n\t \n", cfg));
+    EXPECT_FALSE(core::ParseConfigIni("\xEF\xBB\xBF\r\n", cfg));
+    EXPECT_TRUE(core::ParseConfigIni("# intentionally default\n", cfg));
+
+    const auto tmp = std::filesystem::temp_directory_path() / "gif_in_dialog_test_empty.ini";
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    }
+    EXPECT_FALSE(core::LoadConfigFile(tmp, cfg));
+    std::filesystem::remove(tmp, ec);
 }
