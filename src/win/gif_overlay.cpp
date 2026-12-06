@@ -157,6 +157,7 @@ void GifOverlayWindow::SyncZOrder(HWND target_hwnd) {
     if (target_hwnd != nullptr) {
         if (!IsWindow(target_hwnd) || !IsWindowVisible(target_hwnd) || IsIconic(target_hwnd)) {
             if (!is_hidden_) {
+                KillTimer(hwnd_, kFrameTimerId);
                 ShowWindow(hwnd_, SW_HIDE);
                 is_hidden_ = true;
             }
@@ -165,6 +166,7 @@ void GifOverlayWindow::SyncZOrder(HWND target_hwnd) {
         HWND root_owner = GetAncestor(target_hwnd, GA_ROOTOWNER);
         if (root_owner && IsIconic(root_owner)) {
             if (!is_hidden_) {
+                KillTimer(hwnd_, kFrameTimerId);
                 ShowWindow(hwnd_, SW_HIDE);
                 is_hidden_ = true;
             }
@@ -172,8 +174,13 @@ void GifOverlayWindow::SyncZOrder(HWND target_hwnd) {
         }
     }
 
-    const UINT show_flag = is_hidden_ ? SWP_SHOWWINDOW : 0;
+    const bool was_hidden = is_hidden_;
+    const UINT show_flag = was_hidden ? SWP_SHOWWINDOW : 0;
     is_hidden_ = false;
+    if (was_hidden && gif_.frames.size() > 1) {
+        RenderCurrentFrame();
+        ScheduleNextFrame();
+    }
 
     if (target_hwnd == nullptr || HasExStyle(target_hwnd, WS_EX_TOPMOST)) {
         if (!HasExStyle(hwnd_, WS_EX_TOPMOST) || show_flag) {

@@ -3,10 +3,13 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <memory>
 #include <unordered_set>
 #include <vector>
 
 #include "core/dialog_classifier.h"
+
+struct IUIAutomationElement;
 
 namespace win {
 
@@ -21,6 +24,8 @@ struct DetectedDialogEvent {
     HWND dialog_hwnd = nullptr;   // Non-null only for standalone HWND dialogs
     DWORD pid = 0;
     bool is_in_window_uia = false;
+    bool is_explicit_test = false;
+    std::shared_ptr<IUIAutomationElement> uia_element;
     core::DialogCandidate candidate;
 };
 
@@ -38,6 +43,8 @@ struct DialogClosedEvent {
 
 class DialogWatcher {
 public:
+    static constexpr UINT_PTR kInspectCoalesceTimerId = 101;
+
     DialogWatcher() = default;
     ~DialogWatcher();
 
@@ -52,6 +59,19 @@ public:
     void AddTrackedHwnd(HWND hwnd);
     void RemoveTrackedHwnd(HWND hwnd);
 
+    // Called by TrayApp when an in-window UIA dialog is accepted/closed so only
+    // active overlays are polled on the UIA background thread.
+    bool AddTrackedUiaDialog(uint64_t key,
+                             HWND target_hwnd,
+                             const std::shared_ptr<IUIAutomationElement>& element,
+                             const core::Rect& initial_rect,
+                             double dpi_scale);
+    void RemoveTrackedUiaDialog(uint64_t key);
+
+    // Watch/unwatch a specific thread inside our own process (used for "Test GIF...").
+    void WatchOwnProcessThread(DWORD thread_id);
+    void UnwatchOwnProcessThread();
+
     // Explicitly inspect a known HWND (e.g., for the tray menu's "Test GIF..." dialog).
     void InspectExplicitHwnd(HWND hwnd);
 
@@ -59,6 +79,8 @@ public:
     void ProcessCoalescedInspections();
 
 private:
+    struct UiaSharedState;
+
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook,
                                       DWORD event,
                                       HWND hwnd,
@@ -69,15 +91,16 @@ private:
     void HandleWinEvent(DWORD event, HWND hwnd, LONG id_object, LONG id_child);
 
     void ScheduleHwndInspect(HWND hwnd, bool from_dialog_start);
-    void InspectAndPostHwnd(HWND hwnd, bool from_dialog_start);
+    void InspectAndPostHwnd(HWND hwnd, bool from_dialog_start, bool is_explicit_test = false);
 
     static DWORD WINAPI UiaThreadProc(LPVOID param);
-    void RunUiaLoop();
+    static void RunUiaLoop(std::shared_ptr<UiaSharedState> state);
 
     static DialogWatcher* instance_;
 
     HWND controller_hwnd_ = nullptr;
     std::vector<HWINEVENTHOOK> hooks_;
+    HWINEVENTHOOK own_thread_hook_ = nullptr;
     std::unordered_set<HWND> tracked_hwnds_;
 
     struct PendingInspect {
@@ -86,11 +109,9 @@ private:
         ULONGLONG due_tick = 0;
     };
     std::vector<PendingInspect> pending_inspects_;
-    static constexpr UINT_PTR kInspectCoalesceTimerId = 101;
 
+    std::shared_ptr<UiaSharedState> uia_state_;
     HANDLE uia_thread_ = nullptr;
-    HANDLE uia_wake_event_ = nullptr;
-    HANDLE uia_stop_event_ = nullptr;
 };
 
 }  // namespace win
